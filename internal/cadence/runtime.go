@@ -66,7 +66,10 @@ type (
 		workflowClient  client.Client
 		namespaceClient client.NamespaceClient
 		workers         []worker.Worker
-		fatalStops      *sync.WaitGroup
+		// stopWorker[i] stops workers[i] once. A fatal error and the shutdown
+		// can both ask for it; the later caller waits for the stop in flight,
+		// because the SDK's Stop is not safe to call concurrently.
+		stopWorker []func()
 	}
 
 	listOpenWorkflowsFn func(ctx context.Context, request *workflowservice.ListOpenWorkflowExecutionsRequest) (*workflowservice.ListOpenWorkflowExecutionsResponse, error)
@@ -105,21 +108,18 @@ func NewRuntime(params RuntimeParams) (Runtime, error) {
 		return nil, xerrors.Errorf("failed to create workflow client: %w", err)
 	}
 
-	fatalStops := &sync.WaitGroup{}
 	workers := make([]worker.Worker, len(params.Config.Workflows.Workers))
+	stopWorker := make([]func(), len(workers))
 	for i, workerConfig := range params.Config.Workflows.Workers {
 		var w worker.Worker
+		stop := sync.OnceFunc(func() { w.Stop() })
 		w = worker.New(
 			workflowClient,
 			workerConfig.TaskList,
-			newWorkerOptions(
-				workerConfig,
-				logger,
-				trackStop(fatalStops, func() { w.Stop() }),
-				params.OnWorkerFatalError,
-			),
+			newWorkerOptions(workerConfig, logger, stop, params.OnWorkerFatalError),
 		)
 		workers[i] = w
+		stopWorker[i] = stop
 	}
 
 	runtime := &runtimeImpl{
@@ -128,7 +128,7 @@ func NewRuntime(params RuntimeParams) (Runtime, error) {
 		workflowClient:  workflowClient,
 		namespaceClient: namespaceClient,
 		workers:         workers,
-		fatalStops:      fatalStops,
+		stopWorker:      stopWorker,
 	}
 
 	return runtime, nil
@@ -191,14 +191,6 @@ func newConnectionOptions(cadenceConfig config.CadenceConfig, env config.Env) (c
 // 0s) in-flight activities were canceled the instant the worker stopped;
 // this is more grace for all of them, not less.
 const workerStopTimeout = 10 * time.Second
-
-func trackStop(stops *sync.WaitGroup, stop func()) func() {
-	return func() {
-		stops.Add(1)
-		defer stops.Done()
-		stop()
-	}
-}
 
 func newWorkerOptions(
 	workerConfig config.WorkerConfig,
@@ -389,10 +381,7 @@ func (r *runtimeImpl) startWorkers() error {
 
 func (r *runtimeImpl) stopWorkers() {
 	r.logger.Info("stopping workers")
-	for _, w := range r.workers {
-		w.Stop()
+	for _, stop := range r.stopWorker {
+		stop()
 	}
-	// Stop returns at once for a worker that is already stopping itself after
-	// a fatal error, so that stop is waited for here.
-	r.fatalStops.Wait()
 }

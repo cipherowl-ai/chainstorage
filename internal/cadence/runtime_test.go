@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,7 +13,6 @@ import (
 	"go.temporal.io/api/serviceerror"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
-	"go.temporal.io/sdk/worker"
 	"go.uber.org/zap"
 
 	"github.com/coinbase/chainstorage/internal/config"
@@ -181,26 +181,24 @@ func TestNewWorkerOptionsStopsWorkerOnFatalErrorWithoutHandler(t *testing.T) {
 	require.True(t, stopped)
 }
 
-type stubWorker struct {
-	worker.Worker
-}
+func TestStopWorkersJoinsStopInFlightAfterFatalError(t *testing.T) {
+	require := require.New(t)
 
-func (stubWorker) Stop() {}
-
-func TestStopWorkersWaitsForWorkerStoppingAfterFatalError(t *testing.T) {
-	fatalStops := &sync.WaitGroup{}
-	r := &runtimeImpl{
-		logger:     zap.NewNop(),
-		workers:    []worker.Worker{stubWorker{}},
-		fatalStops: fatalStops,
-	}
+	var stops atomic.Int32
 	stopping := make(chan struct{})
 	release := make(chan struct{})
-	fatalStop := trackStop(fatalStops, func() {
+	stop := sync.OnceFunc(func() {
+		stops.Add(1)
 		close(stopping)
 		<-release
 	})
-	go fatalStop()
+	r := &runtimeImpl{
+		logger:     zap.NewNop(),
+		stopWorker: []func(){stop},
+	}
+	options := newWorkerOptions(config.WorkerConfig{TaskList: "default"}, zap.NewNop(), stop, nil)
+
+	go options.OnFatalError(serviceerror.NewNamespaceNotFound("chainstorage-test"))
 	<-stopping
 
 	stopped := make(chan struct{})
@@ -211,7 +209,7 @@ func TestStopWorkersWaitsForWorkerStoppingAfterFatalError(t *testing.T) {
 
 	select {
 	case <-stopped:
-		t.Fatal("stopWorkers returned while a worker was still stopping after a fatal error")
+		t.Fatal("stopWorkers returned while the worker was still stopping after a fatal error")
 	case <-time.After(100 * time.Millisecond):
 	}
 
@@ -221,6 +219,7 @@ func TestStopWorkersWaitsForWorkerStoppingAfterFatalError(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("stopWorkers did not return after the fatal stop finished")
 	}
+	require.Equal(int32(1), stops.Load())
 }
 
 // TestWorkerStopTimeoutCoversRetirementClaimCleanup pins the ordering the
