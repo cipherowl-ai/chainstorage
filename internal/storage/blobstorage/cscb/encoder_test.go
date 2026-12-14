@@ -31,6 +31,7 @@ func TestEncodeCSCB_Zstd(t *testing.T) {
 	data, ok := object.Bytes()
 	require.True(ok)
 	require.Equal(uint64(len(data)), object.Length)
+	require.Zero(object.PeakSpillBytes)
 	require.Equal(api.BlockObjectFormat_BLOCK_OBJECT_FORMAT_CSCB_BATCH, object.Placements[0].ObjectFormat)
 	require.Equal("BLOCKCHAIN_SOLANA/NETWORK_SOLANA_MAINNET/consolidated/v=7/shard=00000000000000000000-00000000000000010000/00000000000000000100-00000000000000000103-"+object.SHA256+".cscb.zstd", object.Key)
 
@@ -159,6 +160,7 @@ func TestEncodeCSCB_SpillsWhenMemoryBudgetExceeded(t *testing.T) {
 	require.NoError(err)
 	require.NoError(reader.Close())
 	require.Len(data, int(object.Length))
+	require.Equal(object.PayloadCompressedLength+object.Length, object.PeakSpillBytes)
 	tempFile := object.tempFile
 	require.NotEmpty(tempFile)
 	require.True(strings.HasPrefix(tempFile, cfg.LocalSpillDir))

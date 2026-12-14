@@ -249,7 +249,7 @@ func (s *blobStorageImpl) UploadConsolidated(ctx context.Context, blocks []inter
 	consolidation := s.config.AWS.Storage.Consolidation
 	internal.RecordConsolidatedUploadProgress(ctx, "s3_encode_config_loaded", len(blocks))
 	encodeStart := time.Now()
-	object, err := cscb.Encode(ctx, cscb.EncodeConfig{
+	cfg := cscb.EncodeConfig{
 		Blockchain:                s.config.Chain.Blockchain,
 		Network:                   s.config.Chain.Network,
 		SideChain:                 s.config.Chain.Sidechain,
@@ -266,7 +266,16 @@ func (s *blobStorageImpl) UploadConsolidated(ctx context.Context, blocks []inter
 		MemoryBudgetBytes:         consolidation.MemoryBudgetBytes,
 		LocalSpillDir:             consolidation.LocalSpillDir,
 		LocalSpillMaxBytes:        consolidation.LocalSpillMaxBytes,
-	}, blocks)
+	}
+	if len(blocks) > 0 && blocks[0].LoadFromSingleBlock {
+		cfg.SingleBlockSource = &cscb.SingleBlockSource{
+			MaxBlocks:     consolidation.MaxInflightRawBlocks,
+			MaxBytes:      consolidation.MaxInflightRawBytes,
+			MaxBlockBytes: consolidation.MaxRawBlockBytes,
+			Load:          s.loadConsolidationInput,
+		}
+	}
+	object, err := cscb.Encode(ctx, cfg, blocks)
 	if err != nil {
 		return "", nil, err
 	}
@@ -278,6 +287,8 @@ func (s *blobStorageImpl) UploadConsolidated(ctx context.Context, blocks []inter
 		zap.String("object_key", object.Key),
 		zap.Int("blocks", len(blocks)),
 		zap.Uint64("compressed_bytes", object.Length),
+		zap.Uint64("encoder_spill_peak_bytes", object.PeakSpillBytes),
+		zap.Bool("streaming_inputs", cfg.SingleBlockSource != nil),
 		zap.Uint64("payload_compressed_bytes", object.PayloadCompressedLength),
 		zap.Uint64("payload_uncompressed_bytes", object.PayloadUncompressedLength),
 		zap.Duration("duration", encodeDuration),

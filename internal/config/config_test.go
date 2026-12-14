@@ -1174,6 +1174,44 @@ func TestConsolidationMaxChunkUncompressedBytesMustBePositiveWhenEnabled(t *test
 	require.Contains(err.Error(), "max_chunk_uncompressed_bytes must be positive when set")
 }
 
+func TestStreamingConsolidationLimits(t *testing.T) {
+	const prefix = "CHAINSTORAGE_AWS_STORAGE_CONSOLIDATION_"
+	t.Setenv("CHAINSTORAGE_STORAGE_TYPE_META", "POSTGRES")
+	t.Setenv(prefix+"ENABLED", "true")
+	t.Setenv(prefix+"MODE", string(config.ConsolidationModeAutoConsolidate))
+	require := testutil.Require(t)
+	cfg, err := config.New()
+	require.NoError(err)
+	require.Zero(cfg.AWS.Storage.Consolidation.MaxInflightRawBytes)
+
+	t.Setenv(prefix+"MAX_INFLIGHT_RAW_BYTES", "128")
+	t.Setenv(prefix+"MAX_RAW_BLOCK_BYTES", "64")
+	t.Setenv(prefix+"MAX_SOURCE_BLOCK_BYTES", "16")
+	t.Setenv(prefix+"LOCAL_SPILL_MAX_BYTES", "1024")
+	cfg, err = config.New()
+	require.NoError(err)
+	c := cfg.AWS.Storage.Consolidation
+	require.Equal(uint64(128), c.MaxInflightRawBytes)
+	require.Equal(uint64(64), c.MaxRawBlockBytes)
+	require.Equal(uint64(16), c.MaxSourceBlockBytes)
+	require.NotNil(c.LocalSpillMaxBytes)
+	require.Equal(uint64(1024), *c.LocalSpillMaxBytes)
+
+	for _, tc := range []struct{ key, value, want string }{
+		{"MAX_INFLIGHT_RAW_BYTES", "63", "max_inflight_raw_bytes"},
+		{"MAX_RAW_BLOCK_BYTES", "0", "max_raw_block_bytes"},
+		{"MAX_SOURCE_BLOCK_BYTES", "0", "max_source_block_bytes"},
+		{"MAX_SOURCE_BLOCK_BYTES", "9223372036854775807", "max_source_block_bytes"},
+		{"LOCAL_SPILL_MAX_BYTES", "0", "local_spill_max_bytes"},
+	} {
+		t.Run(tc.key+"_"+tc.value, func(t *testing.T) {
+			t.Setenv(prefix+tc.key, tc.value)
+			_, err := config.New()
+			testutil.Require(t).ErrorContains(err, tc.want)
+		})
+	}
+}
+
 func TestConsolidationPromoteFinalizedRequiresSafePromotionLag(t *testing.T) {
 	tests := []struct {
 		name        string

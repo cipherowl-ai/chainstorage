@@ -65,6 +65,7 @@ type (
 		MemoryBudgetBytes         *uint64
 		LocalSpillDir             string
 		LocalSpillMaxBytes        *uint64
+		SingleBlockSource         *SingleBlockSource
 	}
 
 	Object struct {
@@ -73,6 +74,7 @@ type (
 		Length                    uint64
 		PayloadUncompressedLength uint64
 		PayloadCompressedLength   uint64
+		PeakSpillBytes            uint64
 		Placements                []internal.BlockPlacement
 
 		data     []byte
@@ -193,6 +195,14 @@ func Encode(ctx context.Context, cfg EncodeConfig, blocks []internal.Consolidate
 		return nil
 	}
 
+	var inputs *inputWindow
+	if cfg.SingleBlockSource != nil {
+		inputs, err = newInputWindow(ctx, cfg.SingleBlockSource, blocks)
+		if err != nil {
+			return nil, err
+		}
+		defer inputs.close()
+	}
 	for i, payload := range blocks {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -218,6 +228,15 @@ func Encode(ctx context.Context, cfg EncodeConfig, blocks []internal.Consolidate
 		}
 		prevHeight = metadata.Height
 
+		if inputs != nil {
+			raw, err := inputs.take(i)
+			if err != nil {
+				return nil, err
+			}
+			payload.RawBlockPayload = internal.BytesPayloadSource(raw)
+		} else if payload.LoadFromSingleBlock {
+			return nil, xerrors.New("CSCB single-block input requires a configured source")
+		}
 		payloadLength, err := validatePayloadSource(payload)
 		if err != nil {
 			return nil, xerrors.Errorf("invalid CSCB payload at height %d: %w", metadata.Height, err)
@@ -302,6 +321,8 @@ func Encode(ctx context.Context, cfg EncodeConfig, blocks []internal.Consolidate
 
 	key := buildObjectKey(cfg, tag, shardStart, shardEnd, startHeight, endHeight, object.SHA256)
 	object.Key = key
+	// Both files grow monotonically and coexist until the payload sink is cleaned up.
+	object.PeakSpillBytes = payloadSink.diskSize + object.diskSize
 	object.PayloadUncompressedLength = totalUncompressed
 	object.PayloadCompressedLength = payloadCompressedLength
 	object.Placements = placements
