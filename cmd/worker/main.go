@@ -1,7 +1,9 @@
 package main
 
 import (
+	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,6 +19,7 @@ import (
 	"github.com/coinbase/chainstorage/internal/gateway"
 	"github.com/coinbase/chainstorage/internal/s3"
 	"github.com/coinbase/chainstorage/internal/storage"
+	"github.com/coinbase/chainstorage/internal/storage/blobstorage/cscb"
 	"github.com/coinbase/chainstorage/internal/storage/blobstorage/downloader"
 	"github.com/coinbase/chainstorage/internal/tally"
 	"github.com/coinbase/chainstorage/internal/tracer"
@@ -67,6 +70,41 @@ func shutdownOnWorkerFatalError(failed *atomic.Bool, forcedExitDelay time.Durati
 	})
 }
 
+// An emptyDir outlives the worker process. Reclaim its abandoned files before
+// Temporal can start an activity with a fresh spill budget.
+func prepareStreamingWorker(cfg *config.Config, logger *zap.Logger) error {
+	c := cfg.AWS.Storage.Consolidation
+	if !c.DedicatedStreamingWorker {
+		return nil
+	}
+	w := &cfg.Workflows
+	workers := w.Workers
+	if len(workers) != 1 || workers[0].TaskList == "" ||
+		workers[0].TaskList != w.BatchConsolidator.TaskList || workers[0].MaxConcurrentActivityExecutionSize != 1 {
+		return fmt.Errorf("dedicated streaming worker requires a single batch queue with activity concurrency one")
+	}
+	// Every worker registers all activities. An unset historical queue also
+	// routes backfills to the live batch queue.
+	otherQueues := []string{
+		w.Backfiller.TaskList, w.Poller.TaskList, w.Benchmarker.TaskList,
+		w.Monitor.TaskList, w.Streamer.TaskList, w.CrossValidator.TaskList,
+		w.EventBackfiller.TaskList, w.Replicator.TaskList, w.Migrator.TaskList,
+		w.SingleBlockRetention.TaskList, w.BatchConsolidator.HistoricalTaskList,
+	}
+	if w.BatchConsolidator.HistoricalTaskList == "" || slices.Contains(otherQueues, w.BatchConsolidator.TaskList) {
+		return fmt.Errorf("dedicated streaming worker requires an isolated batch queue and a separate historical queue")
+	}
+	if !c.Enabled || !c.Mode.IsAutoConsolidate() || c.MaxInflightRawBytes == 0 || c.LocalSpillMaxBytes == nil {
+		return fmt.Errorf("dedicated streaming worker requires bounded automatic consolidation")
+	}
+	removed, err := cscb.RemoveStaleSpills(c.LocalSpillDir)
+	if err != nil {
+		return fmt.Errorf("prepare dedicated streaming worker: %w", err)
+	}
+	logger.Info("prepared streaming spill directory", zap.Int("removed_files", removed))
+	return nil
+}
+
 func startManager(opts ...fx.Option) services.SystemManager {
 	manager := services.NewManager()
 	ctx := manager.Context()
@@ -90,6 +128,7 @@ func startManager(opts ...fx.Option) services.SystemManager {
 		fx.NopLogger,
 		fx.Provide(func() services.SystemManager { return manager }),
 		fx.Provide(func() *zap.Logger { return logger }),
+		fx.Invoke(prepareStreamingWorker),
 		fx.Invoke(workflow.NewManager),
 	)
 

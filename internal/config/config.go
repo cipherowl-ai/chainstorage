@@ -577,6 +577,9 @@ type (
 		MaxInflightRawBytes uint64 `mapstructure:"max_inflight_raw_bytes"`
 		MaxRawBlockBytes    uint64 `mapstructure:"max_raw_block_bytes"`
 		MaxSourceBlockBytes uint64 `mapstructure:"max_source_block_bytes"`
+
+		// This worker owns a private spill volume and cannot stage raw inputs.
+		DedicatedStreamingWorker bool `mapstructure:"-"`
 	}
 
 	SLAConfig struct {
@@ -745,6 +748,11 @@ const (
 	ConsolidationModeSingleBlockOnly ConsolidationMode = "single_block_only"
 	ConsolidationModeShadowDualWrite ConsolidationMode = "shadow_dual_write"
 	ConsolidationModeAutoConsolidate ConsolidationMode = "auto_consolidate"
+
+	// This config-only mode lets older workers reject an image-only rollback
+	// before they can stage raw blocks on a streaming-sized volume.
+	streamingOnlyMode ConsolidationMode = "auto_consolidate_streaming_only"
+
 	// Historical backfill is the manual catch-up mode. It remains separate from
 	// auto_consolidate, which is the normal serial cron mode.
 	ConsolidationModeHistoricalBackfill        ConsolidationMode = "historical_backfill"
@@ -918,7 +926,12 @@ func New(opts ...ConfigOption) (*Config, error) {
 	))); err != nil {
 		return nil, xerrors.Errorf("failed to unmarshal config: %w", err)
 	}
-	if cfg.AWS.Storage.Consolidation.Mode == deprecatedConsolidationModeBeforeSingleBlockRename {
+	switch cfg.AWS.Storage.Consolidation.Mode {
+	case streamingOnlyMode:
+		// Keep the Temporal workflow and activity wire format unchanged.
+		cfg.AWS.Storage.Consolidation.Mode = ConsolidationModeAutoConsolidate
+		cfg.AWS.Storage.Consolidation.DedicatedStreamingWorker = true
+	case deprecatedConsolidationModeBeforeSingleBlockRename:
 		cfg.AWS.Storage.Consolidation.Mode = ConsolidationModeSingleBlockOnly
 	}
 
@@ -1084,6 +1097,9 @@ func (c *Config) WriteBlockStorageBucket() (string, error) {
 
 func (c *Config) validateConsolidationConfig() error {
 	consolidation := c.AWS.Storage.Consolidation
+	if consolidation.DedicatedStreamingWorker && (!consolidation.Enabled || consolidation.MaxInflightRawBytes == 0) {
+		return xerrors.New("streaming-only consolidation requires enabled consolidation and max_inflight_raw_bytes")
+	}
 	switch consolidation.Mode {
 	case ConsolidationModeSingleBlockOnly,
 		ConsolidationModeShadowDualWrite,
