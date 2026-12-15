@@ -298,6 +298,11 @@ func (a *BatchConsolidator) execute(ctx context.Context, request *BatchConsolida
 	if mode == "" {
 		mode = a.config.AWS.Storage.Consolidation.Mode
 	}
+	// A workflow can override the configured mode. On a streaming-only volume
+	// the staged input alone can exceed the pod's entire disk budget.
+	if a.config.AWS.Storage.Consolidation.DedicatedStreamingWorker && !mode.IsAutoConsolidate() {
+		return nil, xerrors.Errorf("dedicated streaming worker refuses consolidation mode %q", mode)
+	}
 	if mode.IsRepairExistingCSCB() {
 		return a.executeRepairExistingCSCB(ctx, request)
 	}

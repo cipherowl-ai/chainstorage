@@ -48,7 +48,7 @@ func TestStreamingConsolidationReusesUploadedObjectAfterPersistenceFailure(t *te
 	require.NoError(t, err)
 	cfg.AWS.Bucket = "test-blocks"
 	cfg.AWS.Storage.Consolidation = config.ConsolidationConfig{
-		Enabled: true, Mode: config.ConsolidationModeAutoConsolidate,
+		Enabled: true, Mode: config.ConsolidationModeAutoConsolidate, DedicatedStreamingWorker: true,
 		Codec: api.Compression_ZSTD, CodecLevel: 1,
 		MaxBlocks: count, CompressionChunkBlocks: 2, ShardSize: 10000,
 		MaxInflightRawBlocks: 2, MaxInflightRawBytes: 8192, MaxRawBlockBytes: 4096, MaxSourceBlockBytes: 4096,
@@ -221,5 +221,15 @@ func (s *streamingS3Fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		assert.Contains(s.t, key, digest)
 	default:
 		http.Error(w, "unexpected request", http.StatusBadRequest)
+	}
+}
+
+func (s *BatchConsolidatorTestSuite) TestDedicatedWorkerRefusesStagingBeforeStorageAccess() {
+	c := &s.batchConsolidator.config.AWS.Storage.Consolidation
+	c.DedicatedStreamingWorker = true
+	c.Mode = config.ConsolidationModeAutoConsolidate
+	for _, mode := range []config.ConsolidationMode{config.ConsolidationModeHistoricalBackfill, config.ConsolidationModeRepairExistingCSCB, config.ConsolidationModeShadowDualWrite} {
+		_, err := s.batchConsolidator.execute(context.Background(), &BatchConsolidatorRequest{Tag: 2, StartHeight: 100, EndHeight: 200, MaxBlocks: 100, Mode: mode})
+		require.ErrorContains(s.T(), err, "dedicated streaming worker refuses")
 	}
 }

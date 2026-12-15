@@ -1183,6 +1183,10 @@ func TestStreamingConsolidationLimits(t *testing.T) {
 	cfg, err := config.New()
 	require.NoError(err)
 	require.Zero(cfg.AWS.Storage.Consolidation.MaxInflightRawBytes)
+	require.False(cfg.AWS.Storage.Consolidation.DedicatedStreamingWorker)
+	t.Setenv(prefix+"MODE", "auto_consolidate_streaming_only")
+	_, err = config.New()
+	require.ErrorContains(err, "streaming-only consolidation")
 
 	t.Setenv(prefix+"MAX_INFLIGHT_RAW_BYTES", "128")
 	t.Setenv(prefix+"MAX_RAW_BLOCK_BYTES", "64")
@@ -1191,6 +1195,8 @@ func TestStreamingConsolidationLimits(t *testing.T) {
 	cfg, err = config.New()
 	require.NoError(err)
 	c := cfg.AWS.Storage.Consolidation
+	require.True(c.DedicatedStreamingWorker)
+	require.Equal(config.ConsolidationModeAutoConsolidate, c.Mode)
 	require.Equal(uint64(128), c.MaxInflightRawBytes)
 	require.Equal(uint64(64), c.MaxRawBlockBytes)
 	require.Equal(uint64(16), c.MaxSourceBlockBytes)

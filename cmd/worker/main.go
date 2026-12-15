@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,7 @@ import (
 	"github.com/coinbase/chainstorage/internal/gateway"
 	"github.com/coinbase/chainstorage/internal/s3"
 	"github.com/coinbase/chainstorage/internal/storage"
+	"github.com/coinbase/chainstorage/internal/storage/blobstorage/cscb"
 	"github.com/coinbase/chainstorage/internal/storage/blobstorage/downloader"
 	"github.com/coinbase/chainstorage/internal/tally"
 	"github.com/coinbase/chainstorage/internal/tracer"
@@ -67,6 +69,29 @@ func shutdownOnWorkerFatalError(failed *atomic.Bool, forcedExitDelay time.Durati
 	})
 }
 
+// An emptyDir outlives the worker process. Reclaim its abandoned files before
+// Temporal can start an activity with a fresh spill budget.
+func prepareStreamingWorker(cfg *config.Config, logger *zap.Logger) error {
+	c := cfg.AWS.Storage.Consolidation
+	if !c.DedicatedStreamingWorker {
+		return nil
+	}
+	workers := cfg.Workflows.Workers
+	if len(workers) != 1 || workers[0].TaskList == "" ||
+		workers[0].TaskList != cfg.Workflows.BatchConsolidator.TaskList || workers[0].MaxConcurrentActivityExecutionSize != 1 {
+		return fmt.Errorf("dedicated streaming worker requires a single batch queue with activity concurrency one")
+	}
+	if !c.Enabled || !c.Mode.IsAutoConsolidate() || c.MaxInflightRawBytes == 0 || c.LocalSpillMaxBytes == nil {
+		return fmt.Errorf("dedicated streaming worker requires bounded automatic consolidation")
+	}
+	removed, err := cscb.RemoveStaleSpills(c.LocalSpillDir)
+	if err != nil {
+		return fmt.Errorf("prepare dedicated streaming worker: %w", err)
+	}
+	logger.Info("prepared streaming spill directory", zap.Int("removed_files", removed))
+	return nil
+}
+
 func startManager(opts ...fx.Option) services.SystemManager {
 	manager := services.NewManager()
 	ctx := manager.Context()
@@ -90,6 +115,7 @@ func startManager(opts ...fx.Option) services.SystemManager {
 		fx.NopLogger,
 		fx.Provide(func() services.SystemManager { return manager }),
 		fx.Provide(func() *zap.Logger { return logger }),
+		fx.Invoke(prepareStreamingWorker),
 		fx.Invoke(workflow.NewManager),
 	)
 
