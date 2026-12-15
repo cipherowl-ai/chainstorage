@@ -42,6 +42,9 @@ type (
 		MetadataID         int64
 		RawBlockPayload    PayloadSource
 		UncompressedLength uint64
+
+		// LoadFromSingleBlock defers the download until the encoder has reserved capacity.
+		LoadFromSingleBlock bool
 	}
 
 	BlockPlacement struct {

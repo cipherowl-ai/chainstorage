@@ -573,14 +573,18 @@ func (a *BatchConsolidator) executeShadowDualWriteWithExpected(
 	}
 
 	buildStart := time.Now()
-	payloads, recordsByID, cleanup, err := a.buildPayloads(ctx, records)
+	stream := mode == config.ConsolidationModeAutoConsolidate && expectedRecords == nil && a.config.AWS.Storage.Consolidation.MaxInflightRawBytes > 0
+	payloads, recordsByID, cleanup, err := a.buildPayloads(ctx, records, stream)
 	if err != nil {
 		return nil, err
 	}
 	defer cleanup()
 	buildDuration := time.Since(buildStart)
-	rawBytes := consolidatedPayloadBytes(payloads)
-	logger.Info("built consolidated payloads", zap.Int("blocks", len(payloads)), zap.Uint64("raw_bytes", rawBytes), zap.Duration("duration", buildDuration))
+	var rawBytes uint64
+	if !stream {
+		rawBytes = consolidatedPayloadBytes(payloads)
+		logger.Info("built consolidated payloads", zap.Int("blocks", len(payloads)), zap.Uint64("raw_bytes", rawBytes), zap.Duration("duration", buildDuration))
+	}
 	sdkactivity.RecordHeartbeat(ctx, "batch_consolidator.payloads_built", len(records))
 
 	uploadCtx := blobstorage.WithConsolidatedUploadProgress(ctx, func(stage string, details ...any) {
@@ -593,6 +597,11 @@ func (a *BatchConsolidator) executeShadowDualWriteWithExpected(
 		return nil, xerrors.Errorf("failed to upload consolidated block object: %w", err)
 	}
 	uploadDuration := time.Since(uploadStart)
+	if stream {
+		for _, p := range placements {
+			rawBytes += p.UncompressedLength
+		}
+	}
 	logger.Info("uploaded consolidated block object", zap.String("object_key", objectKey), zap.Int("placements", len(placements)), zap.Duration("duration", uploadDuration))
 	sdkactivity.RecordHeartbeat(ctx, "batch_consolidator.object_uploaded", objectKey, len(placements))
 	shadowPlacements, err := makeShadowPlacements(recordsByID, objectKey, placements)
@@ -623,6 +632,7 @@ func (a *BatchConsolidator) executeShadowDualWriteWithExpected(
 	logger.Info(
 		"consolidated shadow blocks",
 		zap.Int("scanned_blocks", len(records)),
+		zap.Bool("streaming_inputs", stream),
 		zap.Int("consolidated_blocks", len(shadowPlacements)),
 		zap.Uint64("promoted_blocks", promotedBlocks),
 		zap.String("object_key", objectKey),
@@ -962,6 +972,7 @@ func (a *BatchConsolidator) buildPinnedRepairPayloads(
 func (a *BatchConsolidator) buildPayloads(
 	ctx context.Context,
 	records []*metastorage.BlockMetadataRecord,
+	stream bool,
 ) ([]blobstorage.ConsolidatedBlockPayload, map[int64]*api.BlockMetadata, func(), error) {
 	payloads := make([]blobstorage.ConsolidatedBlockPayload, len(records))
 	recordsByID := make(map[int64]*api.BlockMetadata, len(records))
@@ -972,8 +983,11 @@ func (a *BatchConsolidator) buildPayloads(
 		recordsByID[record.ID] = record.Metadata
 		payloads[i].MetadataID = record.ID
 		payloads[i].Metadata = record.Metadata
+		payloads[i].LoadFromSingleBlock = stream
 	}
-
+	if stream {
+		return payloads, recordsByID, func() {}, nil
+	}
 	tempFiles := make([]string, len(records))
 	cleanup := func() {
 		for _, path := range tempFiles {

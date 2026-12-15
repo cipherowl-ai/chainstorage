@@ -572,6 +572,11 @@ type (
 		SafePromotionLag                         *uint64           `mapstructure:"safe_promotion_lag"`
 		SingleBlockObjectRetention               time.Duration     `mapstructure:"single_block_object_retention"`
 		SingleBlockShadowWriteAfterSyncerCutover bool              `mapstructure:"single_block_shadow_write_after_syncer_cutover"`
+
+		// Set all three byte limits to stream single-block inputs. Zero preserves staged uploads.
+		MaxInflightRawBytes uint64 `mapstructure:"max_inflight_raw_bytes"`
+		MaxRawBlockBytes    uint64 `mapstructure:"max_raw_block_bytes"`
+		MaxSourceBlockBytes uint64 `mapstructure:"max_source_block_bytes"`
 	}
 
 	SLAConfig struct {
@@ -846,12 +851,18 @@ func New(opts ...ConfigOption) (*Config, error) {
 	v.SetDefault("aws.storage.consolidation.flush_interval", "1m")
 	v.SetDefault("aws.storage.consolidation.shadow_timeout", "30s")
 	v.SetDefault("aws.storage.consolidation.max_inflight_raw_blocks", 4)
+	v.SetDefault("aws.storage.consolidation.max_inflight_raw_bytes", 0)
+	v.SetDefault("aws.storage.consolidation.max_raw_block_bytes", 0)
+	v.SetDefault("aws.storage.consolidation.max_source_block_bytes", 0)
 	v.SetDefault("aws.storage.consolidation.memory_budget_bytes", 268435456)
 	v.SetDefault("aws.storage.consolidation.local_spill_dir", "/tmp/chainstorage-cscb")
 	v.SetDefault("aws.storage.consolidation.shard_size", 10000)
 	v.SetDefault("aws.storage.consolidation.multipart_threshold", 134217728)
 	v.SetDefault("aws.storage.consolidation.read_shadow_first", false)
 	v.SetDefault("aws.storage.consolidation.single_block_object_retention", DefaultSingleBlockObjectRetention.String())
+	if err := v.BindEnv("aws.storage.consolidation.local_spill_max_bytes"); err != nil {
+		return nil, xerrors.Errorf("failed to bind local_spill_max_bytes env: %w", err)
+	}
 	if err := v.BindEnv("aws.storage.consolidation.max_chunk_uncompressed_bytes"); err != nil {
 		return nil, xerrors.Errorf("failed to bind max_chunk_uncompressed_bytes env: %w", err)
 	}
@@ -1133,6 +1144,17 @@ func (c *Config) validateConsolidationConfig() error {
 	}
 	if consolidation.MaxInflightRawBlocks == 0 {
 		return xerrors.New("consolidation max_inflight_raw_blocks must be positive")
+	}
+	if consolidation.MaxInflightRawBytes != 0 || consolidation.MaxRawBlockBytes != 0 || consolidation.MaxSourceBlockBytes != 0 {
+		if consolidation.MaxSourceBlockBytes == 0 || consolidation.MaxSourceBlockBytes >= math.MaxInt || consolidation.MaxRawBlockBytes == 0 || consolidation.MaxRawBlockBytes >= math.MaxInt {
+			return xerrors.New("streaming consolidation requires positive max_source_block_bytes and max_raw_block_bytes below the platform read limit")
+		}
+		if consolidation.MaxInflightRawBytes < consolidation.MaxRawBlockBytes {
+			return xerrors.New("consolidation max_inflight_raw_bytes must fit at least one max_raw_block_bytes reservation")
+		}
+		if consolidation.LocalSpillMaxBytes == nil {
+			return xerrors.New("streaming consolidation requires local_spill_max_bytes")
+		}
 	}
 	if consolidation.MemoryBudgetBytes != nil && *consolidation.MemoryBudgetBytes == 0 {
 		return xerrors.New("consolidation memory_budget_bytes must be positive when set")
