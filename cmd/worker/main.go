@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -76,10 +77,22 @@ func prepareStreamingWorker(cfg *config.Config, logger *zap.Logger) error {
 	if !c.DedicatedStreamingWorker {
 		return nil
 	}
-	workers := cfg.Workflows.Workers
+	w := &cfg.Workflows
+	workers := w.Workers
 	if len(workers) != 1 || workers[0].TaskList == "" ||
-		workers[0].TaskList != cfg.Workflows.BatchConsolidator.TaskList || workers[0].MaxConcurrentActivityExecutionSize != 1 {
+		workers[0].TaskList != w.BatchConsolidator.TaskList || workers[0].MaxConcurrentActivityExecutionSize != 1 {
 		return fmt.Errorf("dedicated streaming worker requires a single batch queue with activity concurrency one")
+	}
+	// Every worker registers all activities. An unset historical queue also
+	// routes backfills to the live batch queue.
+	otherQueues := []string{
+		w.Backfiller.TaskList, w.Poller.TaskList, w.Benchmarker.TaskList,
+		w.Monitor.TaskList, w.Streamer.TaskList, w.CrossValidator.TaskList,
+		w.EventBackfiller.TaskList, w.Replicator.TaskList, w.Migrator.TaskList,
+		w.SingleBlockRetention.TaskList, w.BatchConsolidator.HistoricalTaskList,
+	}
+	if w.BatchConsolidator.HistoricalTaskList == "" || slices.Contains(otherQueues, w.BatchConsolidator.TaskList) {
+		return fmt.Errorf("dedicated streaming worker requires an isolated batch queue and a separate historical queue")
 	}
 	if !c.Enabled || !c.Mode.IsAutoConsolidate() || c.MaxInflightRawBytes == 0 || c.LocalSpillMaxBytes == nil {
 		return fmt.Errorf("dedicated streaming worker requires bounded automatic consolidation")

@@ -35,6 +35,22 @@ func TestPrepareStreamingWorker(t *testing.T) {
 	cfg.Workflows.Workers[0].TaskList = "other"
 	require.ErrorContains(t, prepare(), "single batch queue")
 	cfg.Workflows.Workers[0].TaskList = "batch"
+	w := &cfg.Workflows
+	require.ErrorContains(t, prepare(), "isolated batch queue")
+	require.FileExists(t, spill)
+	w.BatchConsolidator.HistoricalTaskList = "history"
+	for _, queue := range []*string{
+		&w.Backfiller.TaskList, &w.Poller.TaskList, &w.Benchmarker.TaskList,
+		&w.Monitor.TaskList, &w.Streamer.TaskList, &w.CrossValidator.TaskList,
+		&w.EventBackfiller.TaskList, &w.Replicator.TaskList, &w.Migrator.TaskList,
+		&w.SingleBlockRetention.TaskList, &w.BatchConsolidator.HistoricalTaskList,
+	} {
+		original := *queue
+		*queue = w.BatchConsolidator.TaskList
+		require.ErrorContains(t, prepare(), "isolated batch queue")
+		require.FileExists(t, spill)
+		*queue = original
+	}
 	c.MaxInflightRawBytes = 0
 	require.ErrorContains(t, prepare(), "bounded automatic")
 	c.MaxInflightRawBytes = 128
