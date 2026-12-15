@@ -8,6 +8,7 @@ import (
 	"testing/iotest"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/uber-go/tally/v4"
 	"go.uber.org/mock/gomock"
@@ -185,11 +186,55 @@ func TestLoadConsolidationInputReadFailure(t *testing.T) {
 	_, err = storage.loadConsolidationInput(t.Context(), metadata)
 	require.ErrorContains(err, "missing S3 body")
 
-	for _, readErr := range []error{io.ErrUnexpectedEOF, context.Canceled} {
+	for _, readErr := range []error{context.Canceled, context.DeadlineExceeded} {
 		body := &consolidationBody{Reader: iotest.ErrReader(readErr)}
 		client.EXPECT().GetObject(gomock.Any(), gomock.Any()).Return(&awss3.GetObjectOutput{Body: body}, nil)
 		_, err = storage.loadConsolidationInput(t.Context(), metadata)
 		require.ErrorIs(err, readErr)
 		require.True(body.closed)
+	}
+}
+
+func TestLoadConsolidationInputInterruptedBody(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failures int
+	}{
+		{"retry", 1},
+		{"exhausted", manager.DefaultPartBodyMaxRetries + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require := testutil.Require(t)
+			storage, client := newConsolidationLoader(t, 1024, 1024)
+			metadata := &api.BlockMetadata{Hash: "abc", ObjectKeyMain: "block.zstd"}
+			raw, err := proto.Marshal(&api.Block{Metadata: &api.BlockMetadata{Hash: "abc"}})
+			require.NoError(err)
+			frame, err := storageutils.Compress(raw, api.Compression_ZSTD)
+			require.NoError(err)
+			attempts := min(tc.failures+1, manager.DefaultPartBodyMaxRetries+1)
+			var previous *consolidationBody
+			client.EXPECT().GetObject(gomock.Any(), gomock.Any()).Times(attempts).
+				DoAndReturn(func(context.Context, *awss3.GetObjectInput, ...func(*awss3.Options)) (*awss3.GetObjectOutput, error) {
+					if previous != nil {
+						require.True(previous.closed)
+					}
+					var r io.Reader = bytes.NewReader(frame)
+					if tc.failures > 0 {
+						tc.failures--
+						r = io.MultiReader(bytes.NewReader(frame[:4]), iotest.ErrReader(io.ErrUnexpectedEOF))
+					}
+					previous = &consolidationBody{Reader: r}
+					return &awss3.GetObjectOutput{Body: previous, ContentLength: aws.Int64(int64(len(frame)))}, nil
+				})
+			got, err := storage.loadConsolidationInput(t.Context(), metadata)
+			if tc.name == "exhausted" {
+				require.ErrorIs(err, io.ErrUnexpectedEOF)
+				require.Nil(got)
+			} else {
+				require.NoError(err)
+				require.Equal(raw, got)
+			}
+			require.True(previous.closed)
+		})
 	}
 }

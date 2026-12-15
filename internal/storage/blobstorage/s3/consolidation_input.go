@@ -2,11 +2,13 @@ package s3
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/klauspost/compress/zstd"
 	"google.golang.org/protobuf/proto"
@@ -54,26 +56,58 @@ func (s *blobStorageImpl) loadConsolidationInput(ctx context.Context, metadata *
 	return proto.Marshal(&block)
 }
 
-func (s *blobStorageImpl) readConsolidationInput(ctx context.Context, bucket, key string) ([]byte, error) {
-	output, err := s.client.GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
-	if err != nil {
-		return nil, err
-	}
-	if output == nil || output.Body == nil {
-		return nil, fmt.Errorf("missing S3 body")
-	}
-	defer func() { _ = output.Body.Close() }()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+// Distinguish a broken connection from a decoder rejecting a complete object.
+// Both errors can surface as io.ErrUnexpectedEOF.
+type consolidationReader struct {
+	io.Reader
+	readErr error
+}
 
+func (r *consolidationReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if err != nil && err != io.EOF {
+		r.readErr = err
+	}
+	return n, err
+}
+
+func (s *blobStorageImpl) readConsolidationInput(ctx context.Context, bucket, key string) ([]byte, error) {
+	for retry := 0; ; retry++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		output, err := s.client.GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+		if err != nil {
+			return nil, err
+		}
+		if output == nil || output.Body == nil {
+			return nil, fmt.Errorf("missing S3 body")
+		}
+		if err := ctx.Err(); err != nil {
+			_ = output.Body.Close()
+			return nil, err
+		}
+		body := &consolidationReader{Reader: output.Body}
+		data, err := s.decodeConsolidationInput(body, output.ContentLength, key)
+		_ = output.Body.Close()
+		if body.readErr == nil {
+			return data, err
+		}
+		// Preserve the downloader's body retries without replaying the entire window.
+		if retry >= manager.DefaultPartBodyMaxRetries || errors.Is(body.readErr, context.Canceled) || errors.Is(body.readErr, context.DeadlineExceeded) {
+			return nil, body.readErr
+		}
+	}
+}
+
+func (s *blobStorageImpl) decodeConsolidationInput(body io.Reader, length *int64, key string) ([]byte, error) {
 	limits := s.config.AWS.Storage.Consolidation
 	sourceLimit := limits.MaxSourceBlockBytes
 	codec := storageutils.GetCompressionType(key)
 	if codec == api.Compression_NONE {
 		sourceLimit = min(sourceLimit, limits.MaxRawBlockBytes)
 	}
-	if length := output.ContentLength; length != nil {
+	if length != nil {
 		if *length <= 0 || uint64(*length) > sourceLimit {
 			return nil, fmt.Errorf("invalid content length %d (limit %d)", *length, sourceLimit)
 		}
@@ -82,7 +116,7 @@ func (s *blobStorageImpl) readConsolidationInput(ctx context.Context, bucket, ke
 
 	// Probe one byte past each bound. A decoder can accept EOF at a frame boundary,
 	// so a plain LimitReader at the advertised length could hide a longer body.
-	source := &io.LimitedReader{R: output.Body, N: int64(sourceLimit) + 1}
+	source := &io.LimitedReader{R: body, N: int64(sourceLimit) + 1}
 	decoded, err := consolidationDecoder(source, codec, limits.MaxRawBlockBytes)
 	if err != nil {
 		return nil, err
@@ -96,8 +130,8 @@ func (s *blobStorageImpl) readConsolidationInput(ctx context.Context, bucket, ke
 		return nil, fmt.Errorf("decoded input exceeds raw block limit %d", limits.MaxRawBlockBytes)
 	}
 	size := int64(sourceLimit) + 1 - source.N
-	if output.ContentLength != nil && size != *output.ContentLength {
-		return nil, fmt.Errorf("source length mismatch: read %d, expected %d", size, *output.ContentLength)
+	if length != nil && size != *length {
+		return nil, fmt.Errorf("source length mismatch: read %d, expected %d", size, *length)
 	}
 	if source.N == 0 {
 		return nil, fmt.Errorf("source exceeds block limit %d", sourceLimit)
