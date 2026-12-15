@@ -294,10 +294,11 @@ type (
 
 	ReplicatorWorkflowConfig struct {
 		WorkflowConfig `mapstructure:",squash"`
-		BatchSize      uint64 `mapstructure:"batch_size" validate:"required"`
-		MiniBatchSize  uint64 `mapstructure:"mini_batch_size" validate:"required"`
-		CheckpointSize uint64 `mapstructure:"checkpoint_size" validate:"required,gtfield=BatchSize"`
-		Parallelism    int    `mapstructure:"parallelism" validate:"required"`
+		SyncInterval   time.Duration `mapstructure:"sync_interval" validate:"gte=0"`
+		BatchSize      uint64        `mapstructure:"batch_size" validate:"required"`
+		MiniBatchSize  uint64        `mapstructure:"mini_batch_size" validate:"required"`
+		CheckpointSize uint64        `mapstructure:"checkpoint_size" validate:"required,gtfield=BatchSize"`
+		Parallelism    int           `mapstructure:"parallelism" validate:"required"`
 		// Http sizes the connection pool of the replicator's own http client,
 		// which talks to the replication source rather than to a chain node.
 		Http HttpPoolConfig `mapstructure:"http"`
@@ -880,9 +881,7 @@ func New(opts ...ConfigOption) (*Config, error) {
 	if err := v.BindEnv("aws.storage.consolidation.safe_promotion_lag"); err != nil {
 		return nil, xerrors.Errorf("failed to bind safe_promotion_lag env: %w", err)
 	}
-	// The connection pool knobs are absent from the config templates on
-	// purpose: a missing key means "keep the client's own default". They
-	// therefore need an explicit binding to be settable from the environment.
+	// Viper needs explicit bindings for optional keys absent from the templates.
 	for _, key := range []string{
 		"chain.client.max_conns",
 		"chain.client.idle_conn_timeout",
@@ -890,6 +889,7 @@ func New(opts ...ConfigOption) (*Config, error) {
 		"blob_downloader.http.idle_conn_timeout",
 		"workflows.replicator.http.max_conns",
 		"workflows.replicator.http.idle_conn_timeout",
+		"workflows.replicator.sync_interval",
 	} {
 		if err := v.BindEnv(key); err != nil {
 			return nil, xerrors.Errorf("failed to bind %v env: %w", key, err)

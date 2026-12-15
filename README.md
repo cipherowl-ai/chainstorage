@@ -723,6 +723,12 @@ Start the replicator workflow:
 go run ./cmd/admin workflow start --workflow replicator --input '{"Tag": 0, "StartHeight": 1000000, "EndHeight": 1001000}' --blockchain ethereum --network mainnet --env local
 ```
 
+For continuous replication, set `workflows.replicator.sync_interval` in the
+network configuration to a positive duration such as `10s`. The worker sleeps
+after each cycle and defaults to one minute when the setting is absent.
+An explicit `SyncInterval` in the workflow request takes precedence and carries
+over to the next run. Omit it to pick up the configured interval on each run.
+
 Inspect currently due single-block retention cohorts in an exact repaired range
 without deleting:
 ```shell

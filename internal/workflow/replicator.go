@@ -49,7 +49,7 @@ type (
 		CheckpointSize  uint64 // Optional. If not specified, it is read from the workflow config.
 		Parallelism     int    // Optional. If not specified, it is read from the workflow config.
 		ContinuousSync  bool   // Optional. Whether to continuously sync data
-		SyncInterval    string // Optional. Interval for continuous sync
+		SyncInterval    string // Optional. Overrides the configured delay between continuous sync cycles.
 	}
 )
 
@@ -143,6 +143,9 @@ func (w *Replicator) execute(ctx workflow.Context, request *ReplicatorRequest) e
 		})
 
 		syncInterval := defaultSyncInterval
+		if cfg.SyncInterval > 0 {
+			syncInterval = cfg.SyncInterval
+		}
 		if request.SyncInterval != "" {
 			interval, err := time.ParseDuration(request.SyncInterval)
 			if err == nil {
@@ -320,7 +323,6 @@ func (w *Replicator) execute(ctx workflow.Context, request *ReplicatorRequest) e
 			newRequest := *request
 			newRequest.StartHeight = request.EndHeight
 			newRequest.EndHeight = 0
-			// Wait for syncInterval minutes before starting a new continuous sync workflow.
 			err := workflow.Sleep(ctx, syncInterval)
 			if err != nil {
 				return xerrors.Errorf("workflow await failed: %w", err)
