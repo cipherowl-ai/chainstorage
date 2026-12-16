@@ -62,21 +62,36 @@ func (a *Replicator) repairOptimismDeposit(ctx context.Context, file *api.BlockF
 		return nil, false, fmt.Errorf("decode header: %w", err)
 	}
 	var body struct {
-		Hash         common.Hash        `json:"hash"`
-		Transactions types.Transactions `json:"transactions"`
+		Hash         common.Hash       `json:"hash"`
+		Transactions []json.RawMessage `json:"transactions"`
 	}
 	if err := json.Unmarshal(blob.Header, &body); err != nil {
 		return nil, false, fmt.Errorf("decode transactions: %w", err)
 	}
-	txs := body.Transactions
 	if header.Hash() != first.BlockHash || body.Hash != first.BlockHash || !header.Number.IsUint64() ||
-		header.Number.Uint64() != file.Height || len(txs) != len(receipts) ||
+		header.Number.Uint64() != file.Height || len(body.Transactions) != len(receipts) ||
 		block.GetMetadata().GetHash() != file.Hash || block.GetMetadata().GetHeight() != file.Height {
 		return nil, false, fmt.Errorf("inconsistent block header or transaction count")
 	}
-	for _, tx := range txs {
-		if tx == nil {
-			return nil, false, fmt.Errorf("missing transaction in Optimism block")
+	// op-geth computes transaction hashes from the signed payload. The native
+	// parser also consumes the separate mined transaction fields as supplied.
+	txs := make(types.Transactions, len(receipts))
+	for i, data := range body.Transactions {
+		var id struct {
+			Hash      common.Hash     `json:"hash"`
+			Index     *hexutil.Uint64 `json:"transactionIndex"`
+			BlockHash common.Hash     `json:"blockHash"`
+			Height    hexutil.Uint64  `json:"blockNumber"`
+		}
+		if err := json.Unmarshal(data, &id); err != nil {
+			return nil, false, fmt.Errorf("decode transaction metadata %d: %w", i, err)
+		}
+		if err := json.Unmarshal(data, &txs[i]); err != nil {
+			return nil, false, fmt.Errorf("decode transaction %d: %w", i, err)
+		}
+		if txs[i] == nil || id.Hash != txs[i].Hash() || id.BlockHash != body.Hash ||
+			uint64(id.Height) != file.Height || id.Index == nil || uint64(*id.Index) != uint64(i) {
+			return nil, false, fmt.Errorf("inconsistent transaction metadata at index %d", i)
 		}
 	}
 	tx := txs[0]
@@ -112,6 +127,8 @@ func (a *Replicator) repairOptimismDeposit(ctx context.Context, file *api.BlockF
 // transaction identities, sender, recipient, or the per-transaction gas fields.
 func verifyOptimismReceipts(header *types.Header, txs types.Transactions, raw [][]byte, replacement []byte) error {
 	var id struct {
+		// op-geth narrows the wire quantity to uint8 before checking the trie.
+		Type  hexutil.Uint64  `json:"type"`
 		Index *hexutil.Uint64 `json:"transactionIndex"`
 		From  common.Address  `json:"from"`
 		To    common.Address  `json:"to"`
@@ -119,7 +136,7 @@ func verifyOptimismReceipts(header *types.Header, txs types.Transactions, raw []
 	if err := json.Unmarshal(replacement, &id); err != nil {
 		return err
 	}
-	if id.Index == nil || *id.Index != 0 || id.From != txs[0].From() || id.To != *txs[0].To() {
+	if id.Type != types.DepositTxType || id.Index == nil || *id.Index != 0 || id.From != txs[0].From() || id.To != *txs[0].To() {
 		return fmt.Errorf("replacement does not identify the L1 attributes deposit")
 	}
 

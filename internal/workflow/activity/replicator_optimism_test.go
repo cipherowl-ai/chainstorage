@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/trie"
 	"github.com/stretchr/testify/require"
@@ -63,7 +64,11 @@ func opDepositBlock(t *testing.T) (*api.Block, *api.BlockFile, []byte, string) {
 		Number: big.NewInt(160906381), Difficulty: big.NewInt(0), GasUsed: 67230, GasLimit: 30_000_000,
 		TxHash: types.DeriveSha(txs, trie.NewStackTrie(nil)), ReceiptHash: types.DeriveSha(receipts, trie.NewStackTrie(nil)),
 	}
-	for _, r := range receipts {
+	mined := make([]json.RawMessage, len(txs))
+	for i, r := range receipts {
+		mined[i] = opFields(t, opJSON(t, txs[i]), map[string]any{
+			"transactionIndex": hexutil.Uint64(i), "blockHash": header.Hash(), "blockNumber": hexutil.Uint64(header.Number.Uint64()),
+		})
 		r.BlockHash = header.Hash()
 		r.BlockNumber = header.Number
 	}
@@ -77,7 +82,7 @@ func opDepositBlock(t *testing.T) (*api.Block, *api.BlockFile, []byte, string) {
 		Blockchain: c3.Blockchain_BLOCKCHAIN_OPTIMISM, Network: c3.Network_NETWORK_OPTIMISM_MAINNET,
 		Metadata: &api.BlockMetadata{Tag: 1, Hash: file.Hash, Height: file.Height, Timestamp: file.BlockTimestamp},
 		Blobdata: &api.Block_Ethereum{Ethereum: &api.EthereumBlobdata{
-			Header:              opFields(t, opJSON(t, header), map[string]any{"transactions": txs}),
+			Header:              opFields(t, opJSON(t, header), map[string]any{"transactions": mined}),
 			TransactionReceipts: [][]byte{stub, opJSON(t, receipts[1])},
 			TransactionTraces:   [][]byte{[]byte("first"), []byte("second")},
 		}},
@@ -143,6 +148,7 @@ func TestOptimismDepositProofRequired(t *testing.T) {
 		{"block", map[string]any{"blockHash": common.Hash{1}}, "block position"},
 		{"transaction", map[string]any{"transactionHash": common.Hash{2}}, "block position"},
 		{"index", map[string]any{"transactionIndex": nil}, "identify"},
+		{"oversized type", map[string]any{"type": "0x17e"}, "identify"},
 		{"sender", map[string]any{"from": common.Address{3}}, "identify"},
 		{"gas", map[string]any{"gasUsed": "0x123"}, "inconsistent gas"},
 		{"failed", map[string]any{"status": "0x0"}, "invalid L1 attributes"},
@@ -227,5 +233,28 @@ func TestReplicationOutsideOptimismDepositScope(t *testing.T) {
 		raw, err := storage_utils.Decompress(out.BlockData, api.Compression_GZIP)
 		require.NoError(t, err)
 		require.Equal(t, opaque, raw)
+	}
+}
+
+func TestOptimismDepositRejectsInconsistentTransactionMetadata(t *testing.T) {
+	for key, value := range map[string]any{
+		"hash": common.Hash{3}, "transactionIndex": "0x1", "blockHash": common.Hash{4}, "blockNumber": "0x1",
+	} {
+		t.Run(key, func(t *testing.T) {
+			block, file, _, _ := opDepositBlock(t)
+			blob := block.GetEthereum()
+			var body struct {
+				Transactions []json.RawMessage `json:"transactions"`
+			}
+			require.NoError(t, json.Unmarshal(blob.Header, &body))
+			body.Transactions[0] = opFields(t, body.Transactions[0], map[string]any{key: value})
+			blob.Header = opFields(t, blob.Header, map[string]any{"transactions": body.Transactions})
+			raw, err := proto.Marshal(block)
+			require.NoError(t, err)
+			out, changed, err := new(Replicator).repairOptimismDeposit(t.Context(), file, raw)
+			require.ErrorContains(t, err, "transaction metadata")
+			require.False(t, changed)
+			require.Nil(t, out)
+		})
 	}
 }
