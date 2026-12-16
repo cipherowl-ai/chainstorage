@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"os"
 	"testing"
 	"time"
 
@@ -42,8 +43,11 @@ func (s *replicatorTestSuite) TestContinuousSyncInterval() {
 		{"malformed override", "10s", "bad", 10 * time.Second},
 	} {
 		s.Run(tc.name, func() {
-			if tc.configured != "" {
-				s.T().Setenv("CHAINSTORAGE_WORKFLOWS_REPLICATOR_SYNC_INTERVAL", tc.configured)
+			const key = "CHAINSTORAGE_WORKFLOWS_REPLICATOR_SYNC_INTERVAL"
+			s.T().Setenv(key, tc.configured)
+			if tc.configured == "" {
+				// Viper parses an empty value as a duration. Setenv restores the caller's value on cleanup.
+				s.Require().NoError(os.Unsetenv(key))
 			}
 			env := cadence.NewTestEnv(s)
 			var replicator *Replicator
