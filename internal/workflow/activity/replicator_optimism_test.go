@@ -1,0 +1,231 @@
+package activity
+
+import (
+	"encoding/json"
+	"errors"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/trie"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/coinbase/chainstorage/internal/blockchain/jsonrpc"
+	jsonrpcmocks "github.com/coinbase/chainstorage/internal/blockchain/jsonrpc/mocks"
+	"github.com/coinbase/chainstorage/internal/config"
+	storage_utils "github.com/coinbase/chainstorage/internal/storage/utils"
+	"github.com/coinbase/chainstorage/internal/utils/retry"
+	c3 "github.com/coinbase/chainstorage/protos/coinbase/c3/common"
+	api "github.com/coinbase/chainstorage/protos/coinbase/chainstorage"
+)
+
+func opJSON(t *testing.T, obj any) []byte {
+	t.Helper()
+	data, err := json.Marshal(obj)
+	require.NoError(t, err)
+	return data
+}
+
+func opFields(t *testing.T, data []byte, fields map[string]any) []byte {
+	t.Helper()
+	var obj map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(data, &obj))
+	for k, v := range fields {
+		obj[k] = opJSON(t, v)
+	}
+	return opJSON(t, obj)
+}
+
+// Commit both receipts before substituting a placeholder, so the second
+// transaction and the deposit nonce are part of the proof.
+func opDepositBlock(t *testing.T) (*api.Block, *api.BlockFile, []byte, string) {
+	t.Helper()
+	from := common.HexToAddress("0xdeaddeaddeaddeaddeaddeaddeaddeaddead0001")
+	to := common.HexToAddress("0x4200000000000000000000000000000000000015")
+	txs := types.Transactions{
+		types.NewTx(&types.DepositTx{From: from, To: &to, Gas: 1_000_000, Value: big.NewInt(0), Data: common.FromHex("0x3db6be2b")}),
+		types.NewTx(&types.LegacyTx{To: &from, Gas: 21000, Value: big.NewInt(10)}),
+	}
+	nonce, version := uint64(55671350), types.CanyonDepositReceiptVersion
+	receipts := types.Receipts{
+		{Type: types.DepositTxType, TxHash: txs[0].Hash(), Status: 1, GasUsed: 46230, CumulativeGasUsed: 46230, Logs: []*types.Log{}, DepositNonce: &nonce, DepositReceiptVersion: &version},
+		{TxHash: txs[1].Hash(), TransactionIndex: 1, Status: 1, GasUsed: 21000, CumulativeGasUsed: 67230, Logs: []*types.Log{}},
+	}
+	header := &types.Header{
+		Number: big.NewInt(160906381), Difficulty: big.NewInt(0), GasUsed: 67230, GasLimit: 30_000_000,
+		TxHash: types.DeriveSha(txs, trie.NewStackTrie(nil)), ReceiptHash: types.DeriveSha(receipts, trie.NewStackTrie(nil)),
+	}
+	for _, r := range receipts {
+		r.BlockHash = header.Hash()
+		r.BlockNumber = header.Number
+	}
+	replacement := opFields(t, opJSON(t, receipts[0]), map[string]any{"from": from, "to": to, "l1GasUsed": "0x71d", "l1GasPrice": "0x5a64354"})
+	stub := opFields(t, replacement, map[string]any{
+		"type": "0x0", "status": "0x0", "gasUsed": "0x0", "cumulativeGasUsed": "0x0",
+		"from": "", "to": "", "logsBloom": "", "logs": nil, "depositNonce": nil, "depositReceiptVersion": nil, "l1GasUsed": nil, "l1GasPrice": nil,
+	})
+	file := &api.BlockFile{Tag: 1, Height: header.Number.Uint64(), Hash: header.Hash().Hex(), BlockTimestamp: timestamppb.New(time.Unix(1797411539, 0))}
+	block := &api.Block{
+		Blockchain: c3.Blockchain_BLOCKCHAIN_OPTIMISM, Network: c3.Network_NETWORK_OPTIMISM_MAINNET,
+		Metadata: &api.BlockMetadata{Tag: 1, Hash: file.Hash, Height: file.Height, Timestamp: file.BlockTimestamp},
+		Blobdata: &api.Block_Ethereum{Ethereum: &api.EthereumBlobdata{
+			Header:              opFields(t, opJSON(t, header), map[string]any{"transactions": txs}),
+			TransactionReceipts: [][]byte{stub, opJSON(t, receipts[1])},
+			TransactionTraces:   [][]byte{[]byte("first"), []byte("second")},
+		}},
+	}
+	return block, file, replacement, txs[0].Hash().Hex()
+}
+
+func TestPrepareOptimismDeposit(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		source, target api.Compression
+	}{
+		{"raw", api.Compression_NONE, api.Compression_NONE},
+		{"gzip", api.Compression_GZIP, api.Compression_GZIP},
+		{"transcode", api.Compression_GZIP, api.Compression_ZSTD},
+		{"decompress", api.Compression_ZSTD, api.Compression_NONE},
+		{"compress", api.Compression_NONE, api.Compression_ZSTD},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			block, file, replacement, txHash := opDepositBlock(t)
+			raw, err := proto.Marshal(block)
+			require.NoError(t, err)
+			body, err := storage_utils.Compress(raw, tc.source)
+			require.NoError(t, err)
+			serve := func(data []byte) string {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(data) }))
+				t.Cleanup(srv.Close)
+				return srv.URL
+			}
+			file.FileUrl, file.Compression = serve(body), tc.source
+			rpc := jsonrpcmocks.NewMockClient(gomock.NewController(t))
+			rpc.EXPECT().Call(gomock.Any(), gomock.Eq(&jsonrpc.RequestMethod{Name: "eth_getTransactionReceipt", Timeout: 20 * time.Second}), jsonrpc.Params{txHash}).Return(&jsonrpc.Response{Result: replacement}, nil)
+			a := &Replicator{
+				config: &config.Config{Chain: config.ChainConfig{Blockchain: block.Blockchain, Network: block.Network}},
+				logger: zap.NewNop(), masterRPC: rpc, httpClient: http.DefaultClient,
+				retry: retry.NewWithResult[[]byte](retry.WithLogger(zap.NewNop())),
+			}
+			out, err := a.prepareRawBlockData(t.Context(), file, tc.target)
+			require.NoError(t, err)
+			require.Equal(t, tc.target, out.BlockDataCompression)
+			decoded, err := storage_utils.Decompress(out.BlockData, tc.target)
+			require.NoError(t, err)
+			var got api.Block
+			require.NoError(t, proto.Unmarshal(decoded, &got))
+			block.GetEthereum().TransactionReceipts[0] = replacement
+			require.True(t, proto.Equal(block, &got))
+
+			// A verified block is byte-preserving on replay, with no more node calls.
+			file.FileUrl, file.Compression = serve(out.BlockData), tc.target
+			again, err := a.prepareRawBlockData(t.Context(), file, tc.target)
+			require.NoError(t, err)
+			require.Equal(t, out.BlockData, again.BlockData)
+		})
+	}
+}
+
+func TestOptimismDepositProofRequired(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change map[string]any
+		want   string
+	}{
+		{"block", map[string]any{"blockHash": common.Hash{1}}, "block position"},
+		{"transaction", map[string]any{"transactionHash": common.Hash{2}}, "block position"},
+		{"index", map[string]any{"transactionIndex": nil}, "identify"},
+		{"sender", map[string]any{"from": common.Address{3}}, "identify"},
+		{"gas", map[string]any{"gasUsed": "0x123"}, "inconsistent gas"},
+		{"failed", map[string]any{"status": "0x0"}, "invalid L1 attributes"},
+		{"nonce", map[string]any{"depositNonce": "0x5"}, "receipt root mismatch"},
+		{"version", map[string]any{"depositReceiptVersion": nil}, "receipt root mismatch"},
+		{"no result", nil, "no replacement receipt"},
+		{"node error", nil, "retrieve deposit receipt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			block, file, replacement, hash := opDepositBlock(t)
+			raw, err := proto.Marshal(block)
+			require.NoError(t, err)
+			rpc := jsonrpcmocks.NewMockClient(gomock.NewController(t))
+			call := rpc.EXPECT().Call(gomock.Any(), gomock.Any(), jsonrpc.Params{hash})
+			switch tc.name {
+			case "node error":
+				call.Return(nil, errors.New("node unavailable"))
+			case "no result":
+				call.Return(&jsonrpc.Response{Result: json.RawMessage("null")}, nil)
+			default:
+				call.Return(&jsonrpc.Response{Result: opFields(t, replacement, tc.change)}, nil)
+			}
+			a := &Replicator{masterRPC: rpc, logger: zap.NewNop()}
+			out, changed, err := a.repairOptimismDeposit(t.Context(), file, raw)
+			require.ErrorContains(t, err, tc.want)
+			require.Nil(t, out)
+			require.False(t, changed)
+		})
+	}
+}
+
+func TestOptimismDepositRejectsUnverifiedSource(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*api.EthereumBlobdata)
+		want   string
+	}{
+		{"missing receipts", func(b *api.EthereumBlobdata) { b.TransactionReceipts = nil }, "missing L1 attributes"},
+		{"wrong source position", func(b *api.EthereumBlobdata) {
+			b.TransactionReceipts[0] = opFields(t, b.TransactionReceipts[0], map[string]any{"transactionIndex": "0x1"})
+		}, "unrecognized"},
+		{"nonempty gas", func(b *api.EthereumBlobdata) {
+			b.TransactionReceipts[0] = opFields(t, b.TransactionReceipts[0], map[string]any{"gasUsed": "0x1"})
+		}, "unrecognized"},
+		{"wrong transaction", func(b *api.EthereumBlobdata) {
+			b.TransactionReceipts[0] = opFields(t, b.TransactionReceipts[0], map[string]any{"transactionHash": common.Hash{2}})
+		}, "unverified"},
+		{"tampered header", func(b *api.EthereumBlobdata) {
+			b.Header = opFields(t, b.Header, map[string]any{"receiptsRoot": common.Hash{4}})
+		}, "inconsistent block"},
+		{"missing sibling", func(b *api.EthereumBlobdata) { b.TransactionReceipts = b.TransactionReceipts[:1] }, "inconsistent block"},
+		{"no independent node", func(b *api.EthereumBlobdata) {}, "missing master RPC"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			block, file, _, _ := opDepositBlock(t)
+			tc.change(block.GetEthereum())
+			raw, err := proto.Marshal(block)
+			require.NoError(t, err)
+			out, changed, err := new(Replicator).repairOptimismDeposit(t.Context(), file, raw)
+			require.ErrorContains(t, err, tc.want)
+			require.Nil(t, out)
+			require.False(t, changed)
+		})
+	}
+}
+
+func TestReplicationOutsideOptimismDepositScope(t *testing.T) {
+	opaque := []byte("opaque source payload")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(opaque) }))
+	defer srv.Close()
+	for _, tc := range []struct {
+		network c3.Network
+		height  uint64
+	}{
+		{c3.Network_NETWORK_ETHEREUM_MAINNET, optimismBedrockHeight + 1},
+		{c3.Network_NETWORK_OPTIMISM_MAINNET, optimismBedrockHeight},
+	} {
+		a := &Replicator{config: &config.Config{Chain: config.ChainConfig{Network: tc.network}}, httpClient: srv.Client(), retry: retry.NewWithResult[[]byte](retry.WithLogger(zap.NewNop()))}
+		file := &api.BlockFile{Height: tc.height, FileUrl: srv.URL, BlockTimestamp: timestamppb.Now()}
+		out, err := a.prepareRawBlockData(t.Context(), file, api.Compression_GZIP)
+		require.NoError(t, err)
+		raw, err := storage_utils.Decompress(out.BlockData, api.Compression_GZIP)
+		require.NoError(t, err)
+		require.Equal(t, opaque, raw)
+	}
+}

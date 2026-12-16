@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	tracehttp "gopkg.in/DataDog/dd-trace-go.v1/contrib/net/http"
 
+	"github.com/coinbase/chainstorage/internal/blockchain/jsonrpc"
 	"github.com/coinbase/chainstorage/internal/cadence"
 	"github.com/coinbase/chainstorage/internal/config"
 	"github.com/coinbase/chainstorage/internal/gateway"
@@ -27,6 +28,7 @@ import (
 	"github.com/coinbase/chainstorage/internal/utils/fxparams"
 	"github.com/coinbase/chainstorage/internal/utils/httputil"
 	"github.com/coinbase/chainstorage/internal/utils/retry"
+	"github.com/coinbase/chainstorage/protos/coinbase/c3/common"
 	api "github.com/coinbase/chainstorage/protos/coinbase/chainstorage"
 )
 
@@ -44,6 +46,7 @@ type (
 		config              *config.Config
 		logger              *zap.Logger
 		client              gateway.Client
+		masterRPC           jsonrpc.Client
 		blockDownloader     downloader.BlockDownloader
 		metaStorage         metastorage.MetaStorage
 		singleBlockUploader blobstorage.SingleBlockUploader
@@ -56,6 +59,7 @@ type (
 		fxparams.Params
 		Runtime             cadence.Runtime
 		Client              gateway.Client
+		MasterRPC           jsonrpc.Client `name:"master" optional:"true"`
 		BlockDownloader     downloader.BlockDownloader
 		MetaStorage         metastorage.MetaStorage
 		SingleBlockUploader blobstorage.SingleBlockUploader
@@ -100,6 +104,7 @@ func NewReplicator(params ReplicatorParams) *Replicator {
 		config:              params.Config,
 		logger:              params.Logger,
 		client:              params.Client,
+		masterRPC:           params.MasterRPC,
 		blockDownloader:     params.BlockDownloader,
 		metaStorage:         params.MetaStorage,
 		singleBlockUploader: params.SingleBlockUploader,
@@ -148,29 +153,34 @@ func (a *Replicator) downloadBlockData(ctx context.Context, url string) ([]byte,
 		return bodyBytes, finalizer.Close()
 	})
 }
+
 func (a *Replicator) prepareRawBlockData(ctx context.Context, blockFile *api.BlockFile, compression api.Compression) (*blobstorage.RawBlockData, error) {
 	bodyBytes, err := a.downloadBlockData(ctx, blockFile.FileUrl)
 	if err != nil {
 		return nil, err
 	}
 	var rawBytes []byte
-	var compressedBytes []byte
-
-	sourceCompressionType := blockFile.Compression
-	if sourceCompressionType == compression {
-		compressedBytes = bodyBytes
-		if sourceCompressionType == api.Compression_NONE {
-			rawBytes = bodyBytes
-		}
-
-	} else {
-		rawBytes, err = storage_utils.Decompress(bodyBytes, sourceCompressionType)
+	compressedBytes := bodyBytes
+	checkDeposit := a.config.Network() == common.Network_NETWORK_OPTIMISM_MAINNET && blockFile.Height > optimismBedrockHeight
+	transcode := blockFile.Compression != compression
+	if checkDeposit || transcode || compression == api.Compression_NONE {
+		rawBytes, err = storage_utils.Decompress(bodyBytes, blockFile.Compression)
 		if err != nil {
-			return nil, xerrors.Errorf("failed to decompress block data with type %v: %w", sourceCompressionType.String(), err)
+			return nil, xerrors.Errorf("failed to decompress block data with type %v: %w", blockFile.Compression, err)
 		}
+	}
+	if checkDeposit {
+		var repaired bool
+		rawBytes, repaired, err = a.repairOptimismDeposit(ctx, blockFile, rawBytes)
+		if err != nil {
+			return nil, xerrors.Errorf("verify Optimism deposit at height %d: %w", blockFile.Height, err)
+		}
+		transcode = transcode || repaired
+	}
+	if transcode && compression != api.Compression_NONE {
 		compressedBytes, err = storage_utils.Compress(rawBytes, compression)
 		if err != nil {
-			return nil, xerrors.Errorf("failed to compress block data with type %v: %w", compression.String(), err)
+			return nil, xerrors.Errorf("failed to compress block data with type %v: %w", compression, err)
 		}
 	}
 
