@@ -41,6 +41,7 @@ var (
 type (
 	Replicator struct {
 		baseActivity
+		completeRange       baseActivity
 		config              *config.Config
 		logger              *zap.Logger
 		client              gateway.Client
@@ -62,11 +63,12 @@ type (
 	}
 
 	ReplicatorRequest struct {
-		Tag         uint32
-		StartHeight uint64
-		EndHeight   uint64
-		Parallelism int
-		Compression api.Compression
+		Tag                  uint32
+		StartHeight          uint64
+		EndHeight            uint64
+		Parallelism          int
+		Compression          api.Compression
+		RequireCompleteRange bool `json:",omitempty"`
 	}
 
 	ReplicatorResponse struct {
@@ -97,6 +99,7 @@ func NewReplicator(params ReplicatorParams) *Replicator {
 	httpClient := newReplicatorHTTPClient(params.Config.Workflows.Replicator.Http)
 	a := &Replicator{
 		baseActivity:        newBaseActivity(ActivityReplicator, params.Runtime),
+		completeRange:       newBaseActivity(ActivityReplicatorCompleteRange, params.Runtime),
 		config:              params.Config,
 		logger:              params.Logger,
 		client:              params.Client,
@@ -107,12 +110,18 @@ func NewReplicator(params ReplicatorParams) *Replicator {
 		retry:               retry.NewWithResult[[]byte](retry.WithLogger(params.Logger)),
 	}
 	a.register(a.execute)
+	a.completeRange.register(a.execute)
 	return a
 }
 
 func (a *Replicator) Execute(ctx workflow.Context, request *ReplicatorRequest) (*ReplicatorResponse, error) {
 	var response ReplicatorResponse
-	err := a.executeActivity(ctx, request, &response)
+	handler := &a.baseActivity
+	if request.RequireCompleteRange {
+		// Older workers ignore unknown request fields and can persist a partial range.
+		handler = &a.completeRange
+	}
+	err := handler.executeActivity(ctx, request, &response)
 	return &response, err
 }
 
@@ -219,6 +228,23 @@ func (a *Replicator) prepareRawBlockData(ctx context.Context, blockFile *api.Blo
 	}
 }
 
+// The newest height may be visible before its file. Reject partial ranges before writing any metadata.
+func (r *ReplicatorRequest) validateFiles(files []*api.BlockFile) error {
+	if r.EndHeight <= r.StartHeight || uint64(len(files)) != r.EndHeight-r.StartHeight {
+		return xerrors.Errorf("received %d block files for [%d, %d)", len(files), r.StartHeight, r.EndHeight)
+	}
+	for i, file := range files {
+		height := r.StartHeight + uint64(i)
+		if file == nil || file.Height != height || file.Tag != r.Tag {
+			return xerrors.Errorf("expected block file at height %d with tag %d", height, r.Tag)
+		}
+		if !file.Skipped && (file.FileUrl == "" || file.Hash == "") {
+			return xerrors.Errorf("incomplete block file at height %d", height)
+		}
+	}
+	return nil
+}
+
 func (a *Replicator) execute(ctx context.Context, request *ReplicatorRequest) (*ReplicatorResponse, error) {
 	if err := a.validateRequest(request); err != nil {
 		return nil, err
@@ -234,6 +260,11 @@ func (a *Replicator) execute(ctx context.Context, request *ReplicatorRequest) (*
 	})
 	if err != nil {
 		return nil, err
+	}
+	if request.RequireCompleteRange {
+		if err := request.validateFiles(blocks.GetFiles()); err != nil {
+			return nil, err
+		}
 	}
 	blockMetas := make([]*api.BlockMetadata, len(blocks.Files))
 	logger.Info("Replicating block data")

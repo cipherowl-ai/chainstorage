@@ -729,6 +729,10 @@ after each cycle and defaults to one minute when the setting is absent.
 An explicit `SyncInterval` in the workflow request takes precedence and carries
 over to the next run. Omit it to pick up the configured interval on each run.
 
+Continuous replication copies through the latest height reported by Coinbase
+and resumes at the next height. The latest block can still be replaced by a
+reorg. An explicit `EndHeight` stays exclusive across retries and checkpoints.
+
 Inspect currently due single-block retention cohorts in an exact repaired range
 without deleting:
 ```shell

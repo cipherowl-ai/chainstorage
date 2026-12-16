@@ -18,6 +18,7 @@ import (
 type (
 	LatestBlock struct {
 		baseActivity
+		byTag  baseActivity
 		config *config.Config
 		logger *zap.Logger
 		client gateway.Client
@@ -31,6 +32,7 @@ type (
 	}
 
 	LatestBlockRequest struct {
+		Tag uint32 `json:",omitempty"`
 	}
 
 	LatestBlockResponse struct {
@@ -41,17 +43,23 @@ type (
 func NewLatestBlock(params LatestBlockParams) *LatestBlock {
 	r := &LatestBlock{
 		baseActivity: newBaseActivity(ActivityLatestBlock, params.Runtime),
+		byTag:        newBaseActivity(ActivityLatestBlockByTag, params.Runtime),
 		config:       params.Config,
 		logger:       params.Logger,
 		client:       params.Client,
 	}
 	r.register(r.execute)
+	r.byTag.register(r.execute)
 	return r
 }
 
 func (r *LatestBlock) Execute(ctx workflow.Context, request *LatestBlockRequest) (*LatestBlockResponse, error) {
 	var response LatestBlockResponse
-	err := r.executeActivity(ctx, request, &response)
+	handler := &r.baseActivity
+	if request.Tag != 0 {
+		handler = &r.byTag
+	}
+	err := handler.executeActivity(ctx, request, &response)
 	return &response, err
 }
 
@@ -62,9 +70,12 @@ func (r *LatestBlock) execute(ctx context.Context, request *LatestBlockRequest) 
 
 	logger := r.getLogger(ctx).With(zap.Reflect("request", request))
 
-	latestBlock, err := r.client.GetLatestBlock(ctx, &api.GetLatestBlockRequest{})
+	latestBlock, err := r.client.GetLatestBlock(ctx, &api.GetLatestBlockRequest{Tag: request.Tag})
 	if err != nil {
 		return nil, xerrors.Errorf("failed to get chainstorage latest block: %w", err)
+	}
+	if request.Tag != 0 && latestBlock.GetTag() != request.Tag {
+		return nil, xerrors.Errorf("latest block tag %d does not match requested tag %d", latestBlock.GetTag(), request.Tag)
 	}
 
 	logger.Debug("GetLatestBlock",
