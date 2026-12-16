@@ -41,6 +41,7 @@ var (
 type (
 	Replicator struct {
 		baseActivity
+		completeRange       baseActivity
 		config              *config.Config
 		logger              *zap.Logger
 		client              gateway.Client
@@ -98,6 +99,7 @@ func NewReplicator(params ReplicatorParams) *Replicator {
 	httpClient := newReplicatorHTTPClient(params.Config.Workflows.Replicator.Http)
 	a := &Replicator{
 		baseActivity:        newBaseActivity(ActivityReplicator, params.Runtime),
+		completeRange:       newBaseActivity(ActivityReplicatorCompleteRange, params.Runtime),
 		config:              params.Config,
 		logger:              params.Logger,
 		client:              params.Client,
@@ -108,12 +110,18 @@ func NewReplicator(params ReplicatorParams) *Replicator {
 		retry:               retry.NewWithResult[[]byte](retry.WithLogger(params.Logger)),
 	}
 	a.register(a.execute)
+	a.completeRange.register(a.execute)
 	return a
 }
 
 func (a *Replicator) Execute(ctx workflow.Context, request *ReplicatorRequest) (*ReplicatorResponse, error) {
 	var response ReplicatorResponse
-	err := a.executeActivity(ctx, request, &response)
+	handler := &a.baseActivity
+	if request.RequireCompleteRange {
+		// Older workers ignore unknown request fields and can persist a partial range.
+		handler = &a.completeRange
+	}
+	err := handler.executeActivity(ctx, request, &response)
 	return &response, err
 }
 

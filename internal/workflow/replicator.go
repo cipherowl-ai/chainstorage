@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 	"go.uber.org/fx"
 	"go.uber.org/zap"
@@ -162,26 +163,49 @@ func (w *Replicator) execute(ctx workflow.Context, request *ReplicatorRequest) e
 		includeLatest := request.ContinuousSync && workflow.GetVersion(
 			ctx, replicatorIncludeHeadChangeID, workflow.DefaultVersion, replicatorIncludeHeadVersion,
 		) != workflow.DefaultVersion
-		if request.ContinuousSync && request.EndHeight == 0 {
+		continueSync := func(start, end uint64) error {
+			logger.Info("new continuous sync workflow")
+			next := *request
+			next.StartHeight, next.EndHeight = start, end
+			if err := workflow.Sleep(ctx, syncInterval); err != nil {
+				return xerrors.Errorf("workflow await failed: %w", err)
+			}
+			logger.Info("start new continuous sync workflow")
+			return workflow.NewContinueAsNewError(ctx, w.name, &next)
+		}
+		// All activity attempts can land on older workers during a rolling deployment.
+		olderWorker := func(err error) bool {
+			var appErr *temporal.ApplicationError
+			return includeLatest && xerrors.As(err, &appErr) && appErr.Type() == "ActivityNotRegisteredError"
+		}
+		// Keep the discovered H+1 local. A checkpoint or reorg may resume on a legacy worker
+		// that would otherwise treat it as an explicit bound and skip head validation.
+		exclusiveEnd := request.EndHeight
+		if request.ContinuousSync && exclusiveEnd == 0 {
 			latestRequest := &activity.LatestBlockRequest{}
 			if includeLatest {
 				latestRequest.Tag = tag
 			}
 			latestBlockResponse, err := w.latestBLock.Execute(ctx, latestRequest)
 			if err != nil {
+				if olderWorker(err) {
+					return continueSync(request.StartHeight, 0)
+				}
 				return xerrors.Errorf("failed to get latest block through activity: %w", err)
 			}
-			request.EndHeight = latestBlockResponse.Height
+			exclusiveEnd = latestBlockResponse.Height
 			if includeLatest {
-				if request.EndHeight == math.MaxUint64 {
+				if exclusiveEnd == math.MaxUint64 {
 					return xerrors.New("latest block has no representable exclusive end height")
 				}
 				// Only a discovered head is inclusive. An unchanged or stale head must not rewind the cursor.
-				request.EndHeight = max(request.StartHeight, request.EndHeight+1)
+				exclusiveEnd = max(request.StartHeight, exclusiveEnd+1)
+			} else {
+				request.EndHeight = exclusiveEnd
 			}
 		}
 
-		for startHeight := request.StartHeight; startHeight < request.EndHeight; {
+		for startHeight := request.StartHeight; startHeight < exclusiveEnd; {
 			if startHeight-request.StartHeight >= checkpointSize {
 				newRequest := *request
 				newRequest.StartHeight = startHeight
@@ -191,7 +215,7 @@ func (w *Replicator) execute(ctx workflow.Context, request *ReplicatorRequest) e
 				)
 				return workflow.NewContinueAsNewError(ctx, w.name, &newRequest)
 			}
-			endHeight := startHeight + min(batchSize, request.EndHeight-startHeight)
+			endHeight := startHeight + min(batchSize, exclusiveEnd-startHeight)
 
 			wg := workflow.NewWaitGroup(ctx)
 			wg.Add(parallelism)
@@ -253,6 +277,9 @@ func (w *Replicator) execute(ctx workflow.Context, request *ReplicatorRequest) e
 				}
 				retryResponse, err := replicate(ctx, batchStart)
 				if err != nil {
+					if olderWorker(err) {
+						return continueSync(startHeight, request.EndHeight)
+					}
 					return xerrors.Errorf("failed to replicate mini-batch starting at %d: %w", batchStart, err)
 				}
 				responsesChannel.Send(ctx, *retryResponse)
@@ -320,10 +347,10 @@ func (w *Replicator) execute(ctx workflow.Context, request *ReplicatorRequest) e
 				}
 			}
 			if latestResp != (activity.ReplicatorResponse{}) {
-				gap := request.EndHeight - latestResp.LatestBlockHeight + 1
+				gap := exclusiveEnd - latestResp.LatestBlockHeight + 1
 				if includeLatest {
 					// The exclusive end is one past the source head. Preserve the legacy gauge for existing runs.
-					gap = request.EndHeight - 1 - latestResp.LatestBlockHeight
+					gap = exclusiveEnd - 1 - latestResp.LatestBlockHeight
 				}
 				metrics.Gauge(replicatorHeightGauge).Update(float64(latestResp.LatestBlockHeight))
 				metrics.Gauge(replicatorGapGauge).Update(float64(gap))
@@ -333,16 +360,7 @@ func (w *Replicator) execute(ctx workflow.Context, request *ReplicatorRequest) e
 		}
 
 		if request.ContinuousSync {
-			logger.Info("new continuous sync workflow")
-			newRequest := *request
-			newRequest.StartHeight = request.EndHeight
-			newRequest.EndHeight = 0
-			err := workflow.Sleep(ctx, syncInterval)
-			if err != nil {
-				return xerrors.Errorf("workflow await failed: %w", err)
-			}
-			logger.Info("start new continuous sync workflow")
-			return workflow.NewContinueAsNewError(ctx, w.name, &newRequest)
+			return continueSync(exclusiveEnd, 0)
 		}
 
 		logger.Info("workflow finished")

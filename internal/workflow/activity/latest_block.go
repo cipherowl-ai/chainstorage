@@ -18,6 +18,7 @@ import (
 type (
 	LatestBlock struct {
 		baseActivity
+		byTag  baseActivity
 		config *config.Config
 		logger *zap.Logger
 		client gateway.Client
@@ -42,17 +43,23 @@ type (
 func NewLatestBlock(params LatestBlockParams) *LatestBlock {
 	r := &LatestBlock{
 		baseActivity: newBaseActivity(ActivityLatestBlock, params.Runtime),
+		byTag:        newBaseActivity(ActivityLatestBlockByTag, params.Runtime),
 		config:       params.Config,
 		logger:       params.Logger,
 		client:       params.Client,
 	}
 	r.register(r.execute)
+	r.byTag.register(r.execute)
 	return r
 }
 
 func (r *LatestBlock) Execute(ctx workflow.Context, request *LatestBlockRequest) (*LatestBlockResponse, error) {
 	var response LatestBlockResponse
-	err := r.executeActivity(ctx, request, &response)
+	handler := &r.baseActivity
+	if request.Tag != 0 {
+		handler = &r.byTag
+	}
+	err := handler.executeActivity(ctx, request, &response)
 	return &response, err
 }
 

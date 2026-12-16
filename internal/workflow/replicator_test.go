@@ -68,7 +68,7 @@ func (s *replicatorTestSuite) TestContinuousSyncInterval() {
 			}
 			env, replicator := s.newReplicator()
 			// An idle poll exercises the real sleep without downloading blocks.
-			env.OnActivity(activity.ActivityLatestBlock, mock.Anything, mock.Anything).
+			env.OnActivity(activity.ActivityLatestBlockByTag, mock.Anything, mock.Anything).
 				Return(&activity.LatestBlockResponse{Height: 100}, nil).Once()
 			var timers []time.Duration
 			env.SetOnTimerScheduledListener(func(_ string, d time.Duration) { timers = append(timers, d) })
@@ -95,15 +95,15 @@ func (s *replicatorTestSuite) TestLegacyContinuousSync() {
 
 func (s *replicatorTestSuite) TestContinuousSyncIncludesHeadOnRetry() {
 	env, replicator := s.newReplicator()
-	env.OnActivity(activity.ActivityLatestBlock, mock.Anything, &activity.LatestBlockRequest{Tag: 2}).
+	env.OnActivity(activity.ActivityLatestBlockByTag, mock.Anything, &activity.LatestBlockRequest{Tag: 2}).
 		Return(&activity.LatestBlockResponse{Height: 100}, nil).Once()
 	fileRange := mock.MatchedBy(func(r *activity.ReplicatorRequest) bool {
 		return r.StartHeight == 100 && r.EndHeight == 101 && r.Tag == 2 && r.RequireCompleteRange
 	})
 	// An exhausted activity retry is reprocessed by the workflow before it advances the watermark.
-	env.OnActivity(activity.ActivityReplicator, mock.Anything, fileRange).
+	env.OnActivity(activity.ActivityReplicatorCompleteRange, mock.Anything, fileRange).
 		Return(nil, temporal.NewNonRetryableApplicationError("missing head file", "test", nil)).Once()
-	env.OnActivity(activity.ActivityReplicator, mock.Anything, fileRange).
+	env.OnActivity(activity.ActivityReplicatorCompleteRange, mock.Anything, fileRange).
 		Return(&activity.ReplicatorResponse{LatestBlockHeight: 100}, nil).Once()
 	env.OnActivity(activity.ActivityUpdateWatermark, mock.Anything, &activity.UpdateWatermarkRequest{
 		Tag: 2, ValidateStart: 99, BlockHeight: 100,
@@ -129,10 +129,10 @@ func (s *replicatorTestSuite) TestHeadBoundaries() {
 	} {
 		s.Run(tc.name, func() {
 			env, replicator := s.newReplicator()
-			env.OnActivity(activity.ActivityLatestBlock, mock.Anything, mock.Anything).
+			env.OnActivity(activity.ActivityLatestBlockByTag, mock.Anything, mock.Anything).
 				Return(&activity.LatestBlockResponse{Height: tc.head}, nil).Once()
 			if tc.end > tc.start {
-				env.OnActivity(activity.ActivityReplicator, mock.Anything, mock.MatchedBy(func(r *activity.ReplicatorRequest) bool {
+				env.OnActivity(activity.ActivityReplicatorCompleteRange, mock.Anything, mock.MatchedBy(func(r *activity.ReplicatorRequest) bool {
 					return r.StartHeight == tc.start && r.EndHeight == tc.end
 				})).Return(&activity.ReplicatorResponse{LatestBlockHeight: tc.head}, nil).Once()
 			}
@@ -149,26 +149,40 @@ func (s *replicatorTestSuite) TestHeadBoundaries() {
 	}
 }
 
-func (s *replicatorTestSuite) TestCheckpointKeepsExclusiveEnd() {
+func (s *replicatorTestSuite) TestCheckpointRediscoversHead() {
 	env, replicator := s.newReplicator()
 	request := ReplicatorRequest{StartHeight: 100, ContinuousSync: true, BatchSize: 2, CheckpointSize: 2}
-	env.OnActivity(activity.ActivityLatestBlock, mock.Anything, mock.Anything).
+	env.OnActivity(activity.ActivityLatestBlockByTag, mock.Anything, mock.Anything).
 		Return(&activity.LatestBlockResponse{Height: 102}, nil).Once()
-	env.OnActivity(activity.ActivityReplicator, mock.Anything, mock.MatchedBy(func(r *activity.ReplicatorRequest) bool {
+	env.OnActivity(activity.ActivityReplicatorCompleteRange, mock.Anything, mock.MatchedBy(func(r *activity.ReplicatorRequest) bool {
 		return r.StartHeight == 100 && r.EndHeight == 102
 	})).Return(&activity.ReplicatorResponse{LatestBlockHeight: 101}, nil).Once()
 	_, err := replicator.Execute(context.Background(), &request)
 	next := s.continuation(err)
 	s.Require().Equal(uint64(102), next.StartHeight)
-	s.Require().Equal(uint64(103), next.EndHeight)
+	s.Require().Zero(next.EndHeight)
 	env.AssertExpectations(s.T())
 
 	env, replicator = s.newReplicator()
-	env.OnActivity(activity.ActivityReplicator, mock.Anything, mock.MatchedBy(func(r *activity.ReplicatorRequest) bool {
-		return r.StartHeight == 102 && r.EndHeight == 103 && r.RequireCompleteRange
-	})).Return(&activity.ReplicatorResponse{LatestBlockHeight: 102}, nil).Once()
+	env.OnActivity(activity.ActivityLatestBlockByTag, mock.Anything, mock.Anything).
+		Return(&activity.LatestBlockResponse{Height: 103}, nil).Once()
+	env.OnActivity(activity.ActivityReplicatorCompleteRange, mock.Anything, mock.MatchedBy(func(r *activity.ReplicatorRequest) bool {
+		return r.StartHeight == 102 && r.EndHeight == 104 && r.RequireCompleteRange
+	})).Return(&activity.ReplicatorResponse{LatestBlockHeight: 103}, nil).Once()
 	_, err = replicator.Execute(context.Background(), &next)
-	request.StartHeight = 103
+	request.StartHeight = 104
+	s.Require().Equal(request, s.continuation(err))
+	env.AssertExpectations(s.T())
+}
+
+func (s *replicatorTestSuite) TestCheckpointKeepsExplicitEnd() {
+	env, replicator := s.newReplicator()
+	request := ReplicatorRequest{StartHeight: 100, EndHeight: 103, ContinuousSync: true, BatchSize: 2, CheckpointSize: 2}
+	env.OnActivity(activity.ActivityReplicatorCompleteRange, mock.Anything, mock.MatchedBy(func(r *activity.ReplicatorRequest) bool {
+		return r.StartHeight == 100 && r.EndHeight == 102
+	})).Return(&activity.ReplicatorResponse{LatestBlockHeight: 101}, nil).Once()
+	_, err := replicator.Execute(context.Background(), &request)
+	request.StartHeight = 102
 	s.Require().Equal(request, s.continuation(err))
 	env.AssertExpectations(s.T())
 }
@@ -183,11 +197,44 @@ func (s *replicatorTestSuite) TestBoundedRangeStaysExclusive() {
 	env.AssertExpectations(s.T())
 }
 
+func (s *replicatorTestSuite) TestOlderWorkerCannotAdvance() {
+	for _, tc := range []struct {
+		name, activityName string
+		end                uint64
+	}{
+		{"discovery", activity.ActivityLatestBlockByTag, 0},
+		{"copy", activity.ActivityReplicatorCompleteRange, 0},
+		{"checkpoint", activity.ActivityReplicatorCompleteRange, 101},
+	} {
+		s.Run(tc.name, func() {
+			env, replicator := s.newReplicator()
+			request := ReplicatorRequest{Tag: 2, StartHeight: 100, EndHeight: tc.end, ContinuousSync: true, UpdateWatermark: true, SyncInterval: "5s"}
+			attempts := 1
+			if tc.activityName == activity.ActivityReplicatorCompleteRange {
+				attempts++ // The workflow also reprocesses a failed copy.
+			}
+			if tc.end == 0 && tc.activityName == activity.ActivityReplicatorCompleteRange {
+				env.OnActivity(activity.ActivityLatestBlockByTag, mock.Anything, mock.Anything).
+					Return(&activity.LatestBlockResponse{Height: 100}, nil).Once()
+			}
+			env.OnActivity(tc.activityName, mock.Anything, mock.Anything).
+				Return(nil, temporal.NewNonRetryableApplicationError("old worker", "ActivityNotRegisteredError", nil)).Times(attempts)
+			var timers []time.Duration
+			env.SetOnTimerScheduledListener(func(_ string, d time.Duration) { timers = append(timers, d) })
+			_, err := replicator.Execute(context.Background(), &request)
+			s.Require().Equal(request, s.continuation(err))
+			s.Require().Equal([]time.Duration{5 * time.Second}, timers)
+			env.AssertActivityNotCalled(s.T(), activity.ActivityUpdateWatermark, mock.Anything, mock.Anything)
+			env.AssertExpectations(s.T())
+		})
+	}
+}
+
 func (s *replicatorTestSuite) TestIncompleteHeadCannotAdvance() {
 	env, replicator := s.newReplicator()
-	env.OnActivity(activity.ActivityLatestBlock, mock.Anything, mock.Anything).
+	env.OnActivity(activity.ActivityLatestBlockByTag, mock.Anything, mock.Anything).
 		Return(&activity.LatestBlockResponse{Height: 100}, nil).Once()
-	env.OnActivity(activity.ActivityReplicator, mock.Anything, mock.Anything).
+	env.OnActivity(activity.ActivityReplicatorCompleteRange, mock.Anything, mock.Anything).
 		Return(nil, temporal.NewNonRetryableApplicationError("missing head file", "test", nil)).Twice()
 	_, err := replicator.Execute(context.Background(), &ReplicatorRequest{
 		StartHeight: 100, ContinuousSync: true, UpdateWatermark: true,
@@ -199,9 +246,9 @@ func (s *replicatorTestSuite) TestIncompleteHeadCannotAdvance() {
 
 func (s *replicatorTestSuite) TestReorgAtLatestBlock() {
 	env, replicator := s.newReplicator()
-	env.OnActivity(activity.ActivityLatestBlock, mock.Anything, mock.Anything).
+	env.OnActivity(activity.ActivityLatestBlockByTag, mock.Anything, mock.Anything).
 		Return(&activity.LatestBlockResponse{Height: 100}, nil).Once()
-	env.OnActivity(activity.ActivityReplicator, mock.Anything, mock.Anything).
+	env.OnActivity(activity.ActivityReplicatorCompleteRange, mock.Anything, mock.Anything).
 		Return(&activity.ReplicatorResponse{LatestBlockHeight: 100}, nil).Once()
 	env.OnActivity(activity.ActivityUpdateWatermark, mock.Anything, mock.Anything).
 		Return(nil, temporal.NewNonRetryableApplicationError(parser.ErrInvalidChain.Error(), "test", nil)).Once()
@@ -209,7 +256,7 @@ func (s *replicatorTestSuite) TestReorgAtLatestBlock() {
 	_, err := replicator.Execute(context.Background(), &request)
 	next := s.continuation(err)
 	s.Require().Less(next.StartHeight, request.StartHeight)
-	s.Require().Equal(uint64(101), next.EndHeight)
+	s.Require().Zero(next.EndHeight)
 	s.Require().True(next.ContinuousSync)
 	env.AssertExpectations(s.T())
 }
