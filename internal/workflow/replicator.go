@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -53,7 +54,11 @@ type (
 	}
 )
 
-const defaultSyncInterval = 1 * time.Minute
+const (
+	defaultSyncInterval           = 1 * time.Minute
+	replicatorIncludeHeadChangeID = "replicator.include_head"
+	replicatorIncludeHeadVersion  = 1
+)
 
 const (
 	// Replicator metrics. need to have `workflow.replicator` as prefix
@@ -153,17 +158,31 @@ func (w *Replicator) execute(ctx workflow.Context, request *ReplicatorRequest) e
 			}
 		}
 
+		// Older histories can already have a timer where including the head would schedule a copy.
+		includeLatest := request.ContinuousSync && workflow.GetVersion(
+			ctx, replicatorIncludeHeadChangeID, workflow.DefaultVersion, replicatorIncludeHeadVersion,
+		) != workflow.DefaultVersion
 		if request.ContinuousSync && request.EndHeight == 0 {
-			latestBlockResponse, err := w.latestBLock.Execute(ctx, &activity.LatestBlockRequest{})
+			latestRequest := &activity.LatestBlockRequest{}
+			if includeLatest {
+				latestRequest.Tag = tag
+			}
+			latestBlockResponse, err := w.latestBLock.Execute(ctx, latestRequest)
 			if err != nil {
 				return xerrors.Errorf("failed to get latest block through activity: %w", err)
 			}
-			var chainConfig config.ChainConfig
-			request.EndHeight = latestBlockResponse.Height - chainConfig.IrreversibleDistance
+			request.EndHeight = latestBlockResponse.Height
+			if includeLatest {
+				if request.EndHeight == math.MaxUint64 {
+					return xerrors.New("latest block has no representable exclusive end height")
+				}
+				// Only a discovered head is inclusive. An unchanged or stale head must not rewind the cursor.
+				request.EndHeight = max(request.StartHeight, request.EndHeight+1)
+			}
 		}
 
-		for startHeight := request.StartHeight; startHeight < request.EndHeight; startHeight = startHeight + batchSize {
-			if startHeight >= request.StartHeight+checkpointSize {
+		for startHeight := request.StartHeight; startHeight < request.EndHeight; {
+			if startHeight-request.StartHeight >= checkpointSize {
 				newRequest := *request
 				newRequest.StartHeight = startHeight
 				logger.Info(
@@ -172,19 +191,27 @@ func (w *Replicator) execute(ctx workflow.Context, request *ReplicatorRequest) e
 				)
 				return workflow.NewContinueAsNewError(ctx, w.name, &newRequest)
 			}
-			endHeight := startHeight + batchSize
-			if endHeight > request.EndHeight {
-				endHeight = request.EndHeight
-			}
+			endHeight := startHeight + min(batchSize, request.EndHeight-startHeight)
 
 			wg := workflow.NewWaitGroup(ctx)
 			wg.Add(parallelism)
 			miniBatchCount := int((endHeight-startHeight-1)/miniBatchSize + 1)
 			inputChannel := workflow.NewNamedBufferedChannel(ctx, "replicator.input", miniBatchCount)
-			for batchStart := startHeight; batchStart < endHeight; batchStart = batchStart + miniBatchSize {
+			for batchStart := startHeight; batchStart < endHeight; batchStart += min(miniBatchSize, endHeight-batchStart) {
 				inputChannel.Send(ctx, batchStart)
 			}
 			inputChannel.Close()
+
+			replicate := func(ctx workflow.Context, batchStart uint64) (*activity.ReplicatorResponse, error) {
+				return w.replicator.Execute(ctx, &activity.ReplicatorRequest{
+					Tag:                  tag,
+					StartHeight:          batchStart,
+					EndHeight:            batchStart + min(miniBatchSize, endHeight-batchStart),
+					Parallelism:          parallelism,
+					Compression:          dataCompression,
+					RequireCompleteRange: includeLatest,
+				})
+			}
 
 			reprocessChannel := workflow.NewNamedBufferedChannel(ctx, "replicator.reprocess", miniBatchCount)
 			defer reprocessChannel.Close()
@@ -201,17 +228,7 @@ func (w *Replicator) execute(ctx workflow.Context, request *ReplicatorRequest) e
 						if ok := inputChannel.Receive(ctx, &batchStart); !ok {
 							break
 						}
-						batchEnd := batchStart + miniBatchSize
-						if batchEnd > endHeight {
-							batchEnd = endHeight
-						}
-						replicatorResponse, err := w.replicator.Execute(ctx, &activity.ReplicatorRequest{
-							Tag:         tag,
-							StartHeight: batchStart,
-							EndHeight:   batchEnd,
-							Parallelism: parallelism,
-							Compression: dataCompression,
-						})
+						replicatorResponse, err := replicate(ctx, batchStart)
 						if err != nil {
 							reprocessChannel.Send(ctx, batchStart)
 							logger.Warn(
@@ -219,6 +236,7 @@ func (w *Replicator) execute(ctx workflow.Context, request *ReplicatorRequest) e
 								zap.Uint64("batchStart", batchStart),
 								zap.Error(err),
 							)
+							continue
 						}
 						responsesChannel.Send(ctx, *replicatorResponse)
 					}
@@ -233,19 +251,9 @@ func (w *Replicator) execute(ctx workflow.Context, request *ReplicatorRequest) e
 				if ok := reprocessChannel.ReceiveAsync(&batchStart); !ok {
 					break
 				}
-				batchEnd := batchStart + miniBatchSize
-				if batchEnd > endHeight {
-					batchEnd = endHeight
-				}
-				retryResponse, err := w.replicator.Execute(ctx, &activity.ReplicatorRequest{
-					Tag:         tag,
-					StartHeight: batchStart,
-					EndHeight:   batchEnd,
-					Parallelism: parallelism,
-					Compression: dataCompression,
-				})
+				retryResponse, err := replicate(ctx, batchStart)
 				if err != nil {
-					return xerrors.Errorf("failed to replicate block from %d to %d: %w", batchStart, batchEnd, err)
+					return xerrors.Errorf("failed to replicate mini-batch starting at %d: %w", batchStart, err)
 				}
 				responsesChannel.Send(ctx, *retryResponse)
 			}
@@ -312,10 +320,16 @@ func (w *Replicator) execute(ctx workflow.Context, request *ReplicatorRequest) e
 				}
 			}
 			if latestResp != (activity.ReplicatorResponse{}) {
+				gap := request.EndHeight - latestResp.LatestBlockHeight + 1
+				if includeLatest {
+					// The exclusive end is one past the source head. Preserve the legacy gauge for existing runs.
+					gap = request.EndHeight - 1 - latestResp.LatestBlockHeight
+				}
 				metrics.Gauge(replicatorHeightGauge).Update(float64(latestResp.LatestBlockHeight))
-				metrics.Gauge(replicatorGapGauge).Update(float64(request.EndHeight - latestResp.LatestBlockHeight + 1))
+				metrics.Gauge(replicatorGapGauge).Update(float64(gap))
 				metrics.Gauge(replicatorTimeSinceLastBlockGauge).Update(utils.SinceTimestamp(latestResp.LatestBlockTimestamp).Seconds())
 			}
+			startHeight = endHeight
 		}
 
 		if request.ContinuousSync {

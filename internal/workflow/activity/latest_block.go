@@ -31,6 +31,7 @@ type (
 	}
 
 	LatestBlockRequest struct {
+		Tag uint32 `json:",omitempty"`
 	}
 
 	LatestBlockResponse struct {
@@ -62,9 +63,12 @@ func (r *LatestBlock) execute(ctx context.Context, request *LatestBlockRequest) 
 
 	logger := r.getLogger(ctx).With(zap.Reflect("request", request))
 
-	latestBlock, err := r.client.GetLatestBlock(ctx, &api.GetLatestBlockRequest{})
+	latestBlock, err := r.client.GetLatestBlock(ctx, &api.GetLatestBlockRequest{Tag: request.Tag})
 	if err != nil {
 		return nil, xerrors.Errorf("failed to get chainstorage latest block: %w", err)
+	}
+	if request.Tag != 0 && latestBlock.GetTag() != request.Tag {
+		return nil, xerrors.Errorf("latest block tag %d does not match requested tag %d", latestBlock.GetTag(), request.Tag)
 	}
 
 	logger.Debug("GetLatestBlock",
