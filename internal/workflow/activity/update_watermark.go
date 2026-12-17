@@ -3,6 +3,7 @@ package activity
 import (
 	"context"
 
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 	"go.uber.org/fx"
 	"go.uber.org/zap"
@@ -13,6 +14,7 @@ import (
 	"github.com/coinbase/chainstorage/internal/config"
 	"github.com/coinbase/chainstorage/internal/storage/metastorage"
 	"github.com/coinbase/chainstorage/internal/utils/fxparams"
+	"github.com/coinbase/chainstorage/internal/workflow/activity/errors"
 	api "github.com/coinbase/chainstorage/protos/coinbase/chainstorage"
 )
 
@@ -82,11 +84,11 @@ func (a *UpdateWatermark) execute(ctx context.Context, request *UpdateWatermarkR
 	}
 	blocks, err := a.metaStorage.GetBlocksByHeightRange(ctx, tag, validateStart, request.BlockHeight+1)
 	if err != nil {
-		return nil, xerrors.Errorf("failed to get blocks by tag %d: %w", tag, err)
+		return nil, watermarkValidationError(xerrors.Errorf("failed to get blocks by tag %d: %w", tag, err))
 	}
 	if len(blocks) > 1 {
 		if err := parser.ValidateChain(blocks[1:], blocks[0]); err != nil {
-			return nil, xerrors.Errorf("failed to validate chain: %w", err)
+			return nil, watermarkValidationError(xerrors.Errorf("failed to validate chain: %w", err))
 		}
 	}
 	err = a.metaStorage.PersistBlockMetas(ctx, true, []*api.BlockMetadata{blocks[len(blocks)-1]}, nil)
@@ -95,4 +97,13 @@ func (a *UpdateWatermark) execute(ctx context.Context, request *UpdateWatermarkR
 	}
 
 	return &UpdateWatermarkResponse{BlockHeight: request.BlockHeight}, nil
+}
+
+func watermarkValidationError(err error) error {
+	if !xerrors.Is(err, parser.ErrInvalidChain) {
+		return err
+	}
+	// Only the replicator can refetch the broken link. Keep the sentinel text
+	// so existing workflows recognize the discontinuity after Temporal serialization.
+	return temporal.NewNonRetryableApplicationError(parser.ErrInvalidChain.Error(), errors.ErrTypeInvalidChain, err)
 }

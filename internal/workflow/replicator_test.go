@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"os"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/workflow"
 	"go.uber.org/fx"
+	"go.uber.org/mock/gomock"
 
 	"github.com/coinbase/chainstorage/internal/blockchain/parser"
 	"github.com/coinbase/chainstorage/internal/cadence"
@@ -21,13 +23,16 @@ import (
 	"github.com/coinbase/chainstorage/internal/storage/blobstorage"
 	"github.com/coinbase/chainstorage/internal/storage/blobstorage/downloader"
 	"github.com/coinbase/chainstorage/internal/storage/metastorage"
+	metastoragemocks "github.com/coinbase/chainstorage/internal/storage/metastorage/mocks"
 	"github.com/coinbase/chainstorage/internal/utils/testapp"
 	"github.com/coinbase/chainstorage/internal/workflow/activity"
+	api "github.com/coinbase/chainstorage/protos/coinbase/chainstorage"
 )
 
 type replicatorTestSuite struct {
 	suite.Suite
 	testsuite.WorkflowTestSuite
+	metaStorage *metastoragemocks.MockMetaStorage
 }
 
 func TestReplicatorTestSuite(t *testing.T) {
@@ -36,12 +41,13 @@ func TestReplicatorTestSuite(t *testing.T) {
 
 func (s *replicatorTestSuite) newReplicator() (*cadence.TestEnv, *Replicator) {
 	env := cadence.NewTestEnv(s)
+	s.metaStorage = metastoragemocks.NewMockMetaStorage(gomock.NewController(s.T()))
 	var replicator *Replicator
 	app := testapp.New(s.T(), Module, cadence.WithTestEnv(env),
 		fx.Provide(func() gateway.Client { return nil }),
 		fx.Provide(func() downloader.BlockDownloader { return nil }),
 		fx.Provide(func() blobstorage.SingleBlockUploader { return nil }),
-		fx.Provide(func() metastorage.MetaStorage { return nil }),
+		fx.Provide(func() metastorage.MetaStorage { return s.metaStorage }),
 		fx.Populate(&replicator),
 	)
 	s.T().Cleanup(app.Close)
@@ -244,12 +250,17 @@ func (s *replicatorTestSuite) TestIncompleteHeadCannotAdvance() {
 	env.AssertExpectations(s.T())
 }
 
-func (s *replicatorTestSuite) TestReorgAtLatestBlock() {
+func (s *replicatorTestSuite) newReplicatorAtHead() (*cadence.TestEnv, *Replicator) {
 	env, replicator := s.newReplicator()
 	env.OnActivity(activity.ActivityLatestBlockByTag, mock.Anything, mock.Anything).
 		Return(&activity.LatestBlockResponse{Height: 100}, nil).Once()
 	env.OnActivity(activity.ActivityReplicatorCompleteRange, mock.Anything, mock.Anything).
 		Return(&activity.ReplicatorResponse{LatestBlockHeight: 100}, nil).Once()
+	return env, replicator
+}
+
+func (s *replicatorTestSuite) TestReorgAtLatestBlock() {
+	env, replicator := s.newReplicatorAtHead()
 	env.OnActivity(activity.ActivityUpdateWatermark, mock.Anything, mock.Anything).
 		Return(nil, temporal.NewNonRetryableApplicationError(parser.ErrInvalidChain.Error(), "test", nil)).Once()
 	request := ReplicatorRequest{StartHeight: 100, ContinuousSync: true, UpdateWatermark: true}
@@ -258,6 +269,60 @@ func (s *replicatorTestSuite) TestReorgAtLatestBlock() {
 	s.Require().Less(next.StartHeight, request.StartHeight)
 	s.Require().Zero(next.EndHeight)
 	s.Require().True(next.ContinuousSync)
+	env.AssertExpectations(s.T())
+}
+
+func (s *replicatorTestSuite) TestWatermarkReorgSkipsRetries() {
+	for _, tc := range []struct {
+		name   string
+		blocks []*api.BlockMetadata
+		err    error
+	}{
+		{name: "storage validation", err: fmt.Errorf("failed to validate chain: %w", parser.ErrInvalidChain)},
+		{name: "activity validation", blocks: []*api.BlockMetadata{
+			{Height: 99, Hash: "old"},
+			{Height: 100, ParentHeight: 99, ParentHash: "replacement"},
+		}},
+	} {
+		s.Run(tc.name, func() {
+			env, replicator := s.newReplicatorAtHead()
+			replicator.config.Base().IrreversibleDistance = 10
+			var attempts int
+			s.metaStorage.EXPECT().GetBlocksByHeightRange(gomock.Any(), gomock.Any(), uint64(99), uint64(101)).
+				Do(func(context.Context, uint32, uint64, uint64) { attempts++ }).
+				Return(tc.blocks, tc.err).AnyTimes()
+
+			request := ReplicatorRequest{StartHeight: 100, ContinuousSync: true, UpdateWatermark: true}
+			_, err := replicator.Execute(context.Background(), &request)
+			request.StartHeight = 90
+			s.Require().Equal(request, s.continuation(err))
+			s.Require().Equal(1, attempts)
+			env.AssertExpectations(s.T())
+		})
+	}
+}
+
+func (s *replicatorTestSuite) TestWatermarkRetriesTransientFailures() {
+	env, replicator := s.newReplicatorAtHead()
+	blocks := []*api.BlockMetadata{{Height: 99, Hash: "parent"}, {Height: 100, ParentHash: "parent"}}
+	read := func() *gomock.Call {
+		return s.metaStorage.EXPECT().GetBlocksByHeightRange(gomock.Any(), gomock.Any(), uint64(99), uint64(101))
+	}
+	write := func() *gomock.Call {
+		return s.metaStorage.EXPECT().PersistBlockMetas(gomock.Any(), true, blocks[1:], nil)
+	}
+	gomock.InOrder(
+		read().Return(nil, fmt.Errorf("invalid chain response from storage")),
+		read().Return(blocks, nil),
+		write().Return(fmt.Errorf("temporary write failure")),
+		read().Return(blocks, nil),
+		write().Return(nil),
+	)
+
+	request := ReplicatorRequest{StartHeight: 100, ContinuousSync: true, UpdateWatermark: true}
+	_, err := replicator.Execute(context.Background(), &request)
+	request.StartHeight = 101
+	s.Require().Equal(request, s.continuation(err))
 	env.AssertExpectations(s.T())
 }
 
