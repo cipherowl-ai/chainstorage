@@ -30,7 +30,8 @@ func NewZcashNativeParser(params internal.ParserParams, opts ...internal.ParserF
 	// Note: validateBitcoinTransactionVinVout is intentionally NOT registered.
 	// Zcash shielded transactions can have empty vin (shielded-to-transparent)
 	// or empty vout (transparent-to-shielded) and must pass struct validation
-	// even though the subsequent txFilter will drop them from the output.
+	// even though the subsequent txFilter will drop them from the output. A v7
+	// coinbase has an empty vin too, and the txFilter keeps it.
 	return &bitcoinNativeParserImpl{
 		logger:       log.WithPackage(params.Logger),
 		validate:     v,

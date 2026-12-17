@@ -310,7 +310,7 @@ func TestZcashNativeParser_Coinbase(t *testing.T) {
 			keptIndexes:   []uint64{0, 1},
 		},
 		{
-			name:          "v7 with shielded transactions only",
+			name:          "v7 with no other transaction kept",
 			height:        3685002,
 			transactionID: "a3ec54159640b43f80015337aa6ade75dc8d019eb3f89a98299223449d1a127e",
 			version:       7,

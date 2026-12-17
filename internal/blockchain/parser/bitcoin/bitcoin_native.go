@@ -524,8 +524,8 @@ func (t *BitcoinTransaction) ToApiBitcoinTransaction(index int, metadataMap map[
 	}
 	if t.CoinbaseBundle != nil {
 		// Consumers pair inputs with outputs, so a coinbase needs its one input in
-		// every version. It cannot be added to t.Vin: validation rejects an input
-		// without coinbase data, which a miner may leave empty.
+		// every version. It is added here, after validation, which rejects an input
+		// without coinbase data: a miner may leave that data empty.
 		vin = append(vin, &api.BitcoinTransactionInput{Coinbase: t.CoinbaseBundle.CoinbaseData.Value()})
 	}
 
