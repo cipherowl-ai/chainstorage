@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/suite"
+	"github.com/uber-go/tally/v4"
 	"go.uber.org/fx"
 	"go.uber.org/mock/gomock"
 	"golang.org/x/xerrors"
@@ -15,7 +16,9 @@ import (
 	jsonrpcmocks "github.com/coinbase/chainstorage/internal/blockchain/jsonrpc/mocks"
 	"github.com/coinbase/chainstorage/internal/blockchain/parser"
 	"github.com/coinbase/chainstorage/internal/blockchain/parser/ethereum"
+	"github.com/coinbase/chainstorage/internal/blockchain/parser/ethereum/types"
 	"github.com/coinbase/chainstorage/internal/blockchain/restapi"
+	"github.com/coinbase/chainstorage/internal/config"
 	"github.com/coinbase/chainstorage/internal/dlq"
 	"github.com/coinbase/chainstorage/internal/utils/testapp"
 	"github.com/coinbase/chainstorage/internal/utils/testutil"
@@ -83,6 +86,32 @@ type optimismClientTestSuite struct {
 
 func TestOptimismClientTestSuite(t *testing.T) {
 	suite.Run(t, new(optimismClientTestSuite))
+}
+
+func TestOptimismRetriesOrphanedL1AttributesReceipt(t *testing.T) {
+	require := testutil.Require(t)
+	rpc := jsonrpcmocks.NewMockClient(gomock.NewController(t))
+	client := &EthereumClient{
+		config: &config.Config{Chain: config.ChainConfig{
+			Blockchain: common.Blockchain_BLOCKCHAIN_OPTIMISM,
+			Network:    common.Network_NETWORK_OPTIMISM_MAINNET,
+		}},
+		client: rpc, nodeType: types.EthereumNodeType_ARCHIVAL,
+		metrics: newEthereumClientMetrics(tally.NoopScope),
+	}
+	var block ethereum.EthereumBlockLit
+	require.NoError(json.Unmarshal([]byte(fixtureBlockOptimism), &block))
+	block.Number = 105_235_064
+	canonical := json.RawMessage(`{"blockHash":"` + block.Hash.Value() + `","type":"0x7e","status":"0x1"}`)
+	gomock.InOrder(
+		rpc.EXPECT().BatchCall(gomock.Any(), ethGetTransactionReceiptMethod, gomock.Any()).
+			Return([]*jsonrpc.Response{{Result: json.RawMessage(fixtureReceiptOptimismDuplicateTransaction)}}, nil),
+		rpc.EXPECT().BatchCall(gomock.Any(), ethGetTransactionReceiptMethod, gomock.Any()).
+			Return([]*jsonrpc.Response{{Result: canonical}}, nil),
+	)
+	got, err := client.getBlockTransactionReceipts(t.Context(), &block)
+	require.NoError(err)
+	require.Equal([][]byte{canonical}, got)
 }
 
 func (s *optimismClientTestSuite) SetupTest() {

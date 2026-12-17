@@ -716,8 +716,10 @@ func (c *EthereumClient) getBlockTransactionReceipts(ctx context.Context, block 
 				// Need to retry if the returned transaction belongs to an orphaned block.
 				if receipt.BlockHash.Value() != blockHash {
 
-					// Create a fake receipt for the unsuccessful optimism transaction.
-					if c.config.Blockchain() == common.Blockchain_BLOCKCHAIN_OPTIMISM && len(block.Transactions) > 0 {
+					// The legacy duplicate-transaction fallback cannot represent an L1
+					// attributes deposit. Retry its orphaned receipt like other chains.
+					attributes := transactionIndex == 0 && HasOptimismL1Attributes(c.config.Network(), height)
+					if c.config.Blockchain() == common.Blockchain_BLOCKCHAIN_OPTIMISM && !attributes {
 						c.metrics.transactionReceiptFakeCounter.Inc(1)
 						status := ethereum.EthereumQuantity(transaction_FAILED)
 						blockTransaction := block.Transactions[transactionIndex]
