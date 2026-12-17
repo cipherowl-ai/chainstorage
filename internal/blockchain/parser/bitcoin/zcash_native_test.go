@@ -1,7 +1,11 @@
 package bitcoin
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"io"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -9,6 +13,7 @@ import (
 
 	"github.com/coinbase/chainstorage/internal/blockchain/parser/internal"
 	"github.com/coinbase/chainstorage/internal/utils/testapp"
+	"github.com/coinbase/chainstorage/internal/utils/testutil"
 	"github.com/coinbase/chainstorage/protos/coinbase/c3/common"
 	api "github.com/coinbase/chainstorage/protos/coinbase/chainstorage"
 )
@@ -269,6 +274,182 @@ func TestZcashNativeParser_ParseOptionsPassthrough(t *testing.T) {
 		require.Empty(out.ScriptPublicKey.Assembly)
 		require.Empty(out.ScriptPublicKey.Hex)
 	}
+}
+
+// TestZcashNativeParser_Coinbase covers real blocks on both sides of the NU8
+// upgrade (height 3,685,000), after which a coinbase is version 5, 6 or 7.
+func TestZcashNativeParser_Coinbase(t *testing.T) {
+	tests := []struct {
+		name          string
+		height        uint64
+		transactionID string
+		version       uint64
+		coinbase      string
+		sequence      uint64
+		outputValues  []uint64
+		// keptIndexes are the block positions of the transactions the parser keeps.
+		keptIndexes []uint64
+	}{
+		{
+			name:          "v6 before NU8",
+			height:        3684999,
+			transactionID: "26dcabb78348f4f003c9537f5d2635f35c35016375060e26b2f0d8dbc4821496",
+			version:       6,
+			coinbase:      "03873a3804f09fa693",
+			sequence:      math.MaxUint32,
+			outputValues:  []uint64{41696668, 4166666},
+			keptIndexes:   []uint64{0, 1, 2},
+		},
+		{
+			name:          "v7 with a transparent transaction",
+			height:        3685000,
+			transactionID: "0b9e90950dcef00659a365ea95b701641a66062aa69b82f508fbd63d553756df",
+			version:       7,
+			coinbase:      "f09f8cb82f4d696e6564206279204c75786f722f",
+			outputValues:  []uint64{41712668},
+			keptIndexes:   []uint64{0, 1},
+		},
+		{
+			name:          "v7 with no other transaction kept",
+			height:        3685002,
+			transactionID: "a3ec54159640b43f80015337aa6ade75dc8d019eb3f89a98299223449d1a127e",
+			version:       7,
+			coinbase:      "f09f8cb8",
+			outputValues:  []uint64{41672268},
+			keptIndexes:   []uint64{0},
+		},
+		{
+			name:          "v7 alone in the block",
+			height:        3685003,
+			transactionID: "fa840f62395d469fb36fcd4fadb84d8278ca16b812d70f6e385e5088ef0c570f",
+			version:       7,
+			coinbase:      "f09f8cb8",
+			outputValues:  []uint64{41666668},
+			keptIndexes:   []uint64{0},
+		},
+		{
+			name:          "v7 paid to a shielded address",
+			height:        3685032,
+			transactionID: "29404f52f5320efb02b95a7d4e124c46cea6d9171c6ea5f3378af1c1aee1c8a6",
+			version:       7,
+			coinbase:      "f09f8cb83a207a65636d696e696e67706f6f6c2e636f6d",
+			keptIndexes:   []uint64{0},
+		},
+		{
+			name:          "v5 after NU8",
+			height:        3685006,
+			transactionID: "4bfa4d0b1c8ef3b2c575ba19b730e5b138b5c19a6d5c02dd784cec5dc3b0dfa3",
+			version:       5,
+			coinbase:      "038e3a3804f09f8cb8184d696e65642062792068756e6763756f6e67303330333837510a085c20880e25",
+			sequence:      math.MaxUint32,
+			outputValues:  []uint64{41675468},
+			keptIndexes:   []uint64{0},
+		},
+		{
+			name:          "v6 after NU8, paid to a shielded address",
+			height:        3685011,
+			transactionID: "4287e76d98eb8c58ddc519be1102b8fb47733144f5ab6bb12eeb4ba93828c322",
+			version:       6,
+			coinbase:      "03933a3822f09f8cb83a2047657420536c75696365792059616c6c20736c75696365792e78797a",
+			sequence:      math.MaxUint32,
+			keptIndexes:   []uint64{0},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require := testutil.Require(t)
+			transactions := parseZcashBothWays(t, loadZcashBlock(t, tt.height))
+
+			var keptIndexes []uint64
+			for _, transaction := range transactions {
+				keptIndexes = append(keptIndexes, transaction.Index)
+				require.Equal(transaction.Index == 0, transaction.IsCoinbase)
+			}
+			require.Equal(tt.keptIndexes, keptIndexes)
+
+			coinbase := transactions[0]
+			require.Equal(tt.transactionID, coinbase.TransactionId)
+			require.Equal(tt.version, coinbase.Version)
+			require.Len(coinbase.Inputs, 1)
+			require.Equal(&api.BitcoinTransactionInput{Coinbase: tt.coinbase, Sequence: tt.sequence}, coinbase.Inputs[0])
+			require.Equal(uint64(1), coinbase.InputCount)
+			require.Zero(coinbase.InputValue)
+			require.Zero(coinbase.Fee)
+
+			var outputValues []uint64
+			var outputValue uint64
+			for _, output := range coinbase.Outputs {
+				outputValues = append(outputValues, output.Value)
+				outputValue += output.Value
+			}
+			require.Equal(tt.outputValues, outputValues)
+			require.Equal(uint64(len(tt.outputValues)), coinbase.OutputCount)
+			require.Equal(outputValue, coinbase.OutputValue)
+		})
+	}
+}
+
+// ZIP 248 lets a miner leave the coinbase data empty. Ingestion parses every
+// block, so rejecting one of these would stop the chain.
+func TestZcashNativeParser_CoinbaseWithoutData(t *testing.T) {
+	require := testutil.Require(t)
+	block := loadZcashBlock(t, 3685003)
+	blobdata := block.GetBitcoin()
+	withData := []byte(`"coinbaseData":"f09f8cb8"`)
+	require.Equal(1, bytes.Count(blobdata.Header, withData))
+	blobdata.Header = bytes.Replace(blobdata.Header, withData, []byte(`"coinbaseData":""`), 1)
+
+	transactions := parseZcashBothWays(t, block)
+	require.Len(transactions, 1)
+	require.True(transactions[0].IsCoinbase)
+	require.Len(transactions[0].Inputs, 1)
+	require.Equal(&api.BitcoinTransactionInput{}, transactions[0].Inputs[0])
+	require.Equal(uint64(41666668), transactions[0].OutputValue)
+	require.Zero(transactions[0].Fee)
+}
+
+func loadZcashBlock(t *testing.T, height uint64) *api.Block {
+	t.Helper()
+
+	block, err := testutil.LoadRawBlock(fmt.Sprintf("parser/bitcoin/zcash_raw_block_%d.json", height))
+	require.NoError(t, err)
+	return block
+}
+
+// parseZcashBothWays returns the transactions of ParseBlock after checking that
+// StreamBlockIter yields the same ones.
+func parseZcashBothWays(t *testing.T, block *api.Block) []*api.BitcoinTransaction {
+	t.Helper()
+
+	require := testutil.Require(t)
+	parser, app := newZcashNativeParser(t)
+	defer app.Close()
+
+	nativeBlock, err := parser.ParseBlock(context.Background(), block)
+	require.NoError(err)
+	transactions := nativeBlock.GetBitcoin().GetTransactions()
+	require.Equal(uint64(len(transactions)), nativeBlock.NumTransactions)
+
+	streamer, ok := parser.(internal.BitcoinStreamer)
+	require.True(ok)
+	blobdata := block.GetBitcoin()
+	stream := streamer.StreamBlockIter(
+		context.Background(),
+		func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(blobdata.Header)), nil },
+		NewInMemoryInputTxGroupLoader(blobdata.InputTransactions),
+	)
+	var streamed []*api.BitcoinTransaction
+	for transaction, err := range stream.Transactions() {
+		require.NoError(err)
+		streamed = append(streamed, transaction)
+	}
+
+	require.Len(streamed, len(transactions))
+	for i := range transactions {
+		require.Equal(transactions[i], streamed[i])
+	}
+	return transactions
 }
 
 func newZcashNativeParser(t *testing.T) (internal.NativeParser, testapp.TestApp) {
