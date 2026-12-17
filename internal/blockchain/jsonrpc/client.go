@@ -40,15 +40,17 @@ type (
 		Slave      endpoints.EndpointProvider `name:"slave"`
 		Validator  endpoints.EndpointProvider `name:"validator"`
 		Consensus  endpoints.EndpointProvider `name:"consensus"`
+		Additional endpoints.EndpointProvider `name:"additional" optional:"true"`
 		HTTPClient HTTPClient                 `optional:"true"` // Injected by unit test.
 	}
 
 	ClientResult struct {
 		fx.Out
-		Master    Client `name:"master"`
-		Slave     Client `name:"slave"`
-		Validator Client `name:"validator"`
-		Consensus Client `name:"consensus"`
+		Master     Client `name:"master"`
+		Slave      Client `name:"slave"`
+		Validator  Client `name:"validator"`
+		Consensus  Client `name:"consensus"`
+		Additional Client `name:"additional"`
 	}
 
 	Request struct {
@@ -132,11 +134,20 @@ func New(params ClientParams) (ClientResult, error) {
 		return ClientResult{}, xerrors.Errorf("failed to create consensus client: %w", err)
 	}
 
+	var additional Client
+	if params.Additional != nil && !params.Config.Chain.Client.Additional.EndpointGroup.Empty() {
+		additional, err = newClient(params, params.Additional)
+		if err != nil {
+			return ClientResult{}, xerrors.Errorf("failed to create additional client: %w", err)
+		}
+	}
+
 	return ClientResult{
-		Master:    master,
-		Slave:     slave,
-		Validator: validator,
-		Consensus: consensus,
+		Master:     master,
+		Slave:      slave,
+		Validator:  validator,
+		Consensus:  consensus,
+		Additional: additional,
 	}, nil
 }
 

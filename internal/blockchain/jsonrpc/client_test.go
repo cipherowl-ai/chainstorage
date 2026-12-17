@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io/ioutil"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -30,8 +31,35 @@ type Block struct {
 
 type clientParams struct {
 	fx.In
-	Master jsonrpc.Client `name:"master"`
-	Slave  jsonrpc.Client `name:"slave"`
+	Master     jsonrpc.Client `name:"master"`
+	Slave      jsonrpc.Client `name:"slave"`
+	Additional jsonrpc.Client `name:"additional"`
+}
+
+func TestAdditionalClient(t *testing.T) {
+	require := testutil.Require(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/internal/proxy/optimism_mainnet" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":0,"result":"0xa"}`))
+	}))
+	defer server.Close()
+	cfg, err := config.New()
+	require.NoError(err)
+	cfg.Chain.Client = config.ClientConfig{}
+	cfg.Chain.Client.Additional.EndpointGroup.Endpoints = []config.Endpoint{
+		{Name: "proxy", Url: server.URL + "/internal/proxy/optimism_mainnet", Weight: 1},
+	}
+	var params clientParams
+	app := testapp.New(t, testapp.WithConfig(cfg), jsonrpc.Module, fx.Populate(&params))
+	defer app.Close()
+
+	require.NotNil(params.Additional)
+	resp, err := params.Additional.Call(t.Context(), &jsonrpc.RequestMethod{Name: "eth_chainId", Timeout: time.Second}, nil)
+	require.NoError(err)
+	require.Equal(`"0xa"`, string(resp.Result))
 }
 
 func TestCall(t *testing.T) {
@@ -62,6 +90,7 @@ func TestCall(t *testing.T) {
 
 	client := params.Master
 	require.NotNil(client)
+	require.Nil(params.Additional)
 	response, err := client.Call(context.Background(),
 		&jsonrpc.RequestMethod{Name: "hello", Timeout: time.Duration(5)},
 		jsonrpc.Params{

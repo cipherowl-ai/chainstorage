@@ -48,6 +48,7 @@ type (
 		logger              *zap.Logger
 		client              gateway.Client
 		masterRPC           jsonrpc.Client
+		receiptFallbackRPC  jsonrpc.Client
 		blockDownloader     downloader.BlockDownloader
 		metaStorage         metastorage.MetaStorage
 		singleBlockUploader blobstorage.SingleBlockUploader
@@ -61,6 +62,7 @@ type (
 		Runtime             cadence.Runtime
 		Client              gateway.Client
 		MasterRPC           jsonrpc.Client `name:"master" optional:"true"`
+		ReceiptFallbackRPC  jsonrpc.Client `name:"additional" optional:"true"`
 		BlockDownloader     downloader.BlockDownloader
 		MetaStorage         metastorage.MetaStorage
 		SingleBlockUploader blobstorage.SingleBlockUploader
@@ -108,6 +110,7 @@ func NewReplicator(params ReplicatorParams) *Replicator {
 		logger:              params.Logger,
 		client:              params.Client,
 		masterRPC:           params.MasterRPC,
+		receiptFallbackRPC:  params.ReceiptFallbackRPC,
 		blockDownloader:     params.BlockDownloader,
 		metaStorage:         params.MetaStorage,
 		singleBlockUploader: params.SingleBlockUploader,

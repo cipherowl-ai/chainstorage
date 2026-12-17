@@ -75,24 +75,46 @@ func (a *Replicator) repairOptimismDeposit(ctx context.Context, file *api.BlockF
 	if a.masterRPC == nil {
 		return nil, false, fmt.Errorf("missing master RPC client for deposit repair")
 	}
-	method := &jsonrpc.RequestMethod{Name: "eth_getTransactionReceipt", Timeout: 20 * time.Second}
-	resp, err := a.masterRPC.Call(ctx, method, jsonrpc.Params{first.Hash.Hex()})
-	if err != nil {
-		return nil, false, fmt.Errorf("retrieve deposit receipt: %w", err)
+	replacement, primaryErr := fetchVerifiedOptimismReceipt(ctx, a.masterRPC, header, txs, receipts)
+	if primaryErr != nil {
+		if a.receiptFallbackRPC == nil || ctx.Err() != nil {
+			return nil, false, primaryErr
+		}
+		replacement, err = fetchVerifiedOptimismReceipt(ctx, a.receiptFallbackRPC, header, txs, receipts)
+		if err != nil {
+			return nil, false, fmt.Errorf("master RPC: %w, fallback RPC: %w", primaryErr, err)
+		}
 	}
-	if resp == nil || resp.Error != nil || jsonrpc.IsNullOrEmpty(resp.Result) {
-		return nil, false, fmt.Errorf("no replacement receipt for %s", first.Hash)
-	}
-	if err := verifyOptimismReceipts(header, txs, receipts, resp.Result); err != nil {
-		return nil, false, err
-	}
-	receipts[0] = resp.Result
+	receipts[0] = replacement
 	encoded, err := proto.Marshal(&block)
 	if err != nil {
 		return nil, false, fmt.Errorf("marshal repaired block: %w", err)
 	}
-	a.logger.Warn("Recovered Optimism L1 attributes receipt", zap.Uint64("height", file.Height), zap.String("transaction_hash", first.Hash.Hex()))
+	a.logger.Warn("Recovered Optimism L1 attributes receipt", zap.Uint64("height", file.Height),
+		zap.String("transaction_hash", first.Hash.Hex()), zap.Bool("used_fallback", primaryErr != nil))
 	return encoded, true, nil
+}
+
+func fetchVerifiedOptimismReceipt(ctx context.Context, client jsonrpc.Client, header *types.Header, txs types.Transactions, receipts [][]byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Bound the whole provider attempt, including the JSON-RPC client's transport retries.
+	method := &jsonrpc.RequestMethod{Name: "eth_getTransactionReceipt", Timeout: 20 * time.Second}
+	ctx, cancel := context.WithTimeout(ctx, method.Timeout)
+	defer cancel()
+	hash := txs[0].Hash()
+	resp, err := client.Call(ctx, method, jsonrpc.Params{hash.Hex()})
+	if err != nil {
+		return nil, fmt.Errorf("retrieve deposit receipt: %w", err)
+	}
+	if resp == nil || resp.Error != nil || jsonrpc.IsNullOrEmpty(resp.Result) {
+		return nil, fmt.Errorf("no replacement receipt for %s", hash)
+	}
+	if err := verifyOptimismReceipts(header, txs, receipts, resp.Result); err != nil {
+		return nil, err
+	}
+	return resp.Result, nil
 }
 
 func verifyOptimismTransactions(blob *api.EthereumBlobdata, height uint64, blockHash, depositHash common.Hash) (*types.Header, types.Transactions, error) {

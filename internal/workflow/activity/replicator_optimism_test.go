@@ -1,6 +1,7 @@
 package activity
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"math/big"
@@ -114,11 +115,12 @@ func TestPrepareOptimismDeposit(t *testing.T) {
 				return srv.URL
 			}
 			file.FileUrl, file.Compression = serve(body), tc.source
-			rpc := jsonrpcmocks.NewMockClient(gomock.NewController(t))
+			ctrl := gomock.NewController(t)
+			rpc := jsonrpcmocks.NewMockClient(ctrl)
 			rpc.EXPECT().Call(gomock.Any(), gomock.Eq(&jsonrpc.RequestMethod{Name: "eth_getTransactionReceipt", Timeout: 20 * time.Second}), jsonrpc.Params{txHash}).Return(&jsonrpc.Response{Result: replacement}, nil)
 			a := &Replicator{
 				config: &config.Config{Chain: config.ChainConfig{Blockchain: block.Blockchain, Network: block.Network}},
-				logger: zap.NewNop(), masterRPC: rpc, httpClient: http.DefaultClient,
+				logger: zap.NewNop(), masterRPC: rpc, receiptFallbackRPC: jsonrpcmocks.NewMockClient(ctrl), httpClient: http.DefaultClient,
 				retry: retry.NewWithResult[[]byte](retry.WithLogger(zap.NewNop())),
 			}
 			out, err := a.prepareRawBlockData(t.Context(), file, tc.target)
@@ -138,6 +140,85 @@ func TestPrepareOptimismDeposit(t *testing.T) {
 			require.Equal(t, out.BlockData, again.BlockData)
 		})
 	}
+}
+
+func TestOptimismDepositReceiptFallback(t *testing.T) {
+	block, file, replacement, hash := opDepositBlock(t)
+	raw, err := proto.Marshal(block)
+	require.NoError(t, err)
+	valid := &jsonrpc.Response{Result: replacement}
+	missing := &jsonrpc.Response{Result: json.RawMessage("null")}
+	wrongBlock := &jsonrpc.Response{Result: opFields(t, replacement, map[string]any{"blockHash": common.Hash{1}})}
+	wrongRoot := &jsonrpc.Response{Result: opFields(t, replacement, map[string]any{"depositNonce": "0x5"})}
+	method := &jsonrpc.RequestMethod{Name: "eth_getTransactionReceipt", Timeout: 20 * time.Second}
+	for _, tc := range []struct {
+		name       string
+		primary    *jsonrpc.Response
+		primaryErr error
+		fallback   *jsonrpc.Response
+		wantErr    string
+	}{
+		{"null", missing, nil, valid, ""},
+		{"transport failure", nil, errors.New("unavailable"), valid, ""},
+		{"provider timeout", nil, context.DeadlineExceeded, valid, ""},
+		{"rpc error", &jsonrpc.Response{Error: &jsonrpc.RPCError{Code: -32001}}, nil, valid, ""},
+		{"wrong block", wrongBlock, nil, valid, ""},
+		{"wrong receipt root", wrongRoot, nil, valid, ""},
+		{"both missing", missing, nil, missing, "no replacement receipt"},
+		{"fallback on wrong block", missing, nil, wrongBlock, "block position"},
+		{"unverified fallback", wrongBlock, nil, wrongRoot, "receipt root mismatch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			master, fallback := jsonrpcmocks.NewMockClient(ctrl), jsonrpcmocks.NewMockClient(ctrl)
+			gomock.InOrder(
+				master.EXPECT().Call(gomock.Any(), method, jsonrpc.Params{hash}).Return(tc.primary, tc.primaryErr),
+				fallback.EXPECT().Call(gomock.Any(), method, jsonrpc.Params{hash}).Return(tc.fallback, nil),
+			)
+			a := &Replicator{masterRPC: master, receiptFallbackRPC: fallback, logger: zap.NewNop()}
+			out, changed, err := a.repairOptimismDeposit(t.Context(), file, raw)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.ErrorContains(t, err, "fallback")
+				require.False(t, changed)
+				require.Nil(t, out)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, changed)
+			var got api.Block
+			require.NoError(t, proto.Unmarshal(out, &got))
+			want := proto.Clone(block).(*api.Block)
+			want.GetEthereum().TransactionReceipts[0] = replacement
+			require.True(t, proto.Equal(want, &got))
+
+			// Both mock clients have exhausted their single permitted call.
+			again, changed, err := a.repairOptimismDeposit(t.Context(), file, out)
+			require.NoError(t, err)
+			require.False(t, changed)
+			require.Equal(t, out, again)
+		})
+	}
+}
+
+func TestOptimismDepositCancellationSkipsFallback(t *testing.T) {
+	block, file, _, hash := opDepositBlock(t)
+	raw, err := proto.Marshal(block)
+	require.NoError(t, err)
+	ctrl := gomock.NewController(t)
+	master := jsonrpcmocks.NewMockClient(ctrl)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	master.EXPECT().Call(gomock.Any(), gomock.Any(), jsonrpc.Params{hash}).DoAndReturn(
+		func(context.Context, *jsonrpc.RequestMethod, jsonrpc.Params, ...jsonrpc.Option) (*jsonrpc.Response, error) {
+			cancel()
+			return nil, context.Canceled
+		})
+	a := &Replicator{masterRPC: master, receiptFallbackRPC: jsonrpcmocks.NewMockClient(ctrl)}
+	out, changed, err := a.repairOptimismDeposit(ctx, file, raw)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, changed)
+	require.Nil(t, out)
 }
 
 func TestOptimismDepositProofRequired(t *testing.T) {
