@@ -213,10 +213,11 @@ func verifyOptimismReceipts(header *types.Header, txs types.Transactions, raw []
 		len(deposit.Logs) != 0 || deposit.Bloom != (types.Bloom{}) || cumulative != header.GasUsed {
 		return fmt.Errorf("invalid L1 attributes receipt or block gas total")
 	}
-	// Deposits pay no fees. The native parser stores L1 quantities as uint64.
+	// Deposits pay no fees. The native parser stores L1 quantities and blob gas price as uint64.
 	if deposit.ContractAddress != (common.Address{}) ||
 		(deposit.EffectiveGasPrice != nil && deposit.EffectiveGasPrice.Sign() != 0) ||
 		(deposit.L1Fee != nil && deposit.L1Fee.Sign() != 0) ||
+		(deposit.BlobGasPrice != nil && !deposit.BlobGasPrice.IsUint64()) ||
 		(deposit.L1GasUsed != nil && !deposit.L1GasUsed.IsUint64()) ||
 		(deposit.L1GasPrice != nil && !deposit.L1GasPrice.IsUint64()) {
 		return fmt.Errorf("invalid deposit metadata")

@@ -150,6 +150,7 @@ func TestOptimismDepositReceiptFallback(t *testing.T) {
 	missing := &jsonrpc.Response{Result: json.RawMessage("null")}
 	wrongBlock := &jsonrpc.Response{Result: opFields(t, replacement, map[string]any{"blockHash": common.Hash{1}})}
 	wrongRoot := &jsonrpc.Response{Result: opFields(t, replacement, map[string]any{"depositNonce": "0x5"})}
+	oversizedBlobPrice := &jsonrpc.Response{Result: opFields(t, replacement, map[string]any{"blobGasPrice": "0x10000000000000000"})}
 	method := &jsonrpc.RequestMethod{Name: "eth_getTransactionReceipt", Timeout: 20 * time.Second}
 	for _, tc := range []struct {
 		name       string
@@ -164,7 +165,9 @@ func TestOptimismDepositReceiptFallback(t *testing.T) {
 		{"rpc error", &jsonrpc.Response{Error: &jsonrpc.RPCError{Code: -32001}}, nil, valid, ""},
 		{"wrong block", wrongBlock, nil, valid, ""},
 		{"wrong receipt root", wrongRoot, nil, valid, ""},
+		{"unrepresentable master blob price", oversizedBlobPrice, nil, valid, ""},
 		{"both missing", missing, nil, missing, "no replacement receipt"},
+		{"unrepresentable fallback blob price", missing, nil, oversizedBlobPrice, "invalid deposit metadata"},
 		{"fallback on wrong block", missing, nil, wrongBlock, "block position"},
 		{"unverified fallback", wrongBlock, nil, wrongRoot, "receipt root mismatch"},
 	} {
