@@ -97,6 +97,9 @@ type (
 		BlockHash BitcoinHexString            `json:"blockhash"`
 		BlockTime BitcoinQuantity             `json:"blocktime"`
 		Time      BitcoinQuantity             `json:"time"`
+
+		// CoinbaseBundle is set only on a Zcash v7 coinbase, whose Vin is empty.
+		CoinbaseBundle *ZcashCoinbaseBundle `json:"coinbase"`
 	}
 
 	BitcoinTransactionInput struct {
@@ -518,6 +521,12 @@ func (t *BitcoinTransaction) ToApiBitcoinTransaction(index int, metadataMap map[
 	vin, err := parseVin(t.Vin, metadataMap, optView)
 	if err != nil {
 		return nil, err
+	}
+	if t.CoinbaseBundle != nil {
+		// Consumers pair inputs with outputs, so a coinbase needs its one input in
+		// every version. It cannot be added to t.Vin: validation rejects an input
+		// without coinbase data, which a miner may leave empty.
+		vin = append(vin, &api.BitcoinTransactionInput{Coinbase: t.CoinbaseBundle.CoinbaseData.Value()})
 	}
 
 	vout, err := parseVout(t.Vout, p2pkhVersionByte, optView)
