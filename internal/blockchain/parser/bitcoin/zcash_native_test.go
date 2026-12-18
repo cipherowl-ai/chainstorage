@@ -307,16 +307,18 @@ func TestZcashNativeParser_Coinbase(t *testing.T) {
 			version:       7,
 			coinbase:      "f09f8cb82f4d696e6564206279204c75786f722f",
 			outputValues:  []uint64{41712668},
-			keptIndexes:   []uint64{0, 1},
+			// 2 to 4 pay PQ outputs.
+			keptIndexes: []uint64{0, 1, 2, 3, 4},
 		},
 		{
-			name:          "v7 with no other transaction kept",
+			name:          "v7 with no transparent transaction",
 			height:        3685002,
 			transactionID: "a3ec54159640b43f80015337aa6ade75dc8d019eb3f89a98299223449d1a127e",
 			version:       7,
 			coinbase:      "f09f8cb8",
 			outputValues:  []uint64{41672268},
-			keptIndexes:   []uint64{0},
+			// 1 and 2 pay PQ outputs.
+			keptIndexes: []uint64{0, 1, 2},
 		},
 		{
 			name:          "v7 alone in the block",
@@ -343,7 +345,8 @@ func TestZcashNativeParser_Coinbase(t *testing.T) {
 			coinbase:      "038e3a3804f09f8cb8184d696e65642062792068756e6763756f6e67303330333837510a085c20880e25",
 			sequence:      math.MaxUint32,
 			outputValues:  []uint64{41675468},
-			keptIndexes:   []uint64{0},
+			// 2 and 3 pay PQ outputs.
+			keptIndexes: []uint64{0, 2, 3},
 		},
 		{
 			name:          "v6 after NU8, paid to a shielded address",

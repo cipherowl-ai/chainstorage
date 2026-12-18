@@ -100,6 +100,10 @@ type (
 
 		// CoinbaseBundle is set only on a Zcash v7 coinbase, whose Vin is empty.
 		CoinbaseBundle *ZcashCoinbaseBundle `json:"coinbase"`
+		// The fields below exist only on Zcash v7 transactions.
+		PqVin           []*ZcashPqInput        `json:"pqvin" validate:"omitempty,dive,required"`
+		PqVout          []*ZcashPqOutput       `json:"pqvout" validate:"omitempty,dive,required"`
+		ValuePoolDeltas []*ZcashValuePoolDelta `json:"valuePoolDeltas"`
 	}
 
 	BitcoinTransactionInput struct {
@@ -120,6 +124,8 @@ type (
 		Value        BitcoinDecimalQuantity `json:"value"`
 		N            BitcoinQuantity        `json:"n"`
 		ScriptPubKey *BitcoinScriptPubKey   `json:"scriptPubKey" validate:"required"`
+		// PQ is set only on the stored copy of a spent Zcash PQ output.
+		PQ *ZcashPqCoin `json:"pq,omitempty"`
 	}
 
 	// BitcoinScriptPubKey ...
@@ -146,12 +152,15 @@ type (
 	BitcoinTransactionLit struct {
 		Identifier BitcoinHexString              `json:"txid" validate:"required"`
 		Inputs     []*BitcoinTransactionInputLit `json:"vin" validate:"required"`
+		// PqInputs exist only on Zcash v7 transactions.
+		PqInputs []*BitcoinTransactionInputLit `json:"pqvin"`
 	}
 
 	// Used by the custom unmarshaler of BitcoinTransactionLit.
 	bitcoinTransactionLit struct {
 		Identifier BitcoinHexString              `json:"txid" validate:"required"`
 		Inputs     []*BitcoinTransactionInputLit `json:"vin" validate:"required"`
+		PqInputs   []*BitcoinTransactionInputLit `json:"pqvin"`
 	}
 
 	BitcoinTransactionInputLit struct {
@@ -163,6 +172,9 @@ type (
 	BitcoinInputTransactionLit struct {
 		TxId BitcoinHexString            `json:"txid" validate:"required"`
 		Vout []*BitcoinTransactionOutput `json:"vout" validate:"required,min=1,dive,required"`
+		// PqVout is read only by the client, from a fetched Zcash v7 transaction.
+		// The stored input transactions never have it: see ZcashPqOutput.SpentOutput.
+		PqVout []*ZcashPqOutput `json:"pqvout,omitempty"`
 	}
 
 	bitcoinNativeParserImpl struct {
@@ -529,10 +541,22 @@ func (t *BitcoinTransaction) ToApiBitcoinTransaction(index int, metadataMap map[
 		vin = append(vin, &api.BitcoinTransactionInput{Coinbase: t.CoinbaseBundle.CoinbaseData.Value()})
 	}
 
+	pqVin, err := parseZcashPqVin(t.PqVin, uint64(len(vin)), metadataMap, optView)
+	if err != nil {
+		return nil, err
+	}
+	vin = append(vin, pqVin...)
+
 	vout, err := parseVout(t.Vout, p2pkhVersionByte, optView)
 	if err != nil {
 		return nil, err
 	}
+
+	pqVout, err := parseZcashPqVout(t.PqVout, optView)
+	if err != nil {
+		return nil, err
+	}
+	vout = append(vout, pqVout...)
 
 	var isCoinbase bool
 	var inputValue uint64
@@ -551,7 +575,16 @@ func (t *BitcoinTransaction) ToApiBitcoinTransaction(index int, metadataMap map[
 
 	var fee uint64
 	if !isCoinbase {
-		fee = inputValue - outputValue
+		if t.ValuePoolDeltas != nil {
+			// Inputs minus outputs misses the shielded and PQ parts of a v7
+			// transaction. It states its fee instead.
+			fee, err = zcashStatedFee(t.ValuePoolDeltas)
+			if err != nil {
+				return nil, xerrors.Errorf("transaction %s: %w", t.TxId.Value(), err)
+			}
+		} else {
+			fee = inputValue - outputValue
+		}
 	}
 
 	hexValue := t.Hex.Value()
@@ -603,6 +636,9 @@ func parseVin(vin []*BitcoinTransactionInput, metadataMap map[string][]*api.Bitc
 
 			if input.FromOutput == nil {
 				return nil, xerrors.Errorf("output index not found in input transaction's vout, outputs=%+v, input=%+v", outputs, input)
+			}
+			if input.FromOutput.GetScriptPublicKey().GetType() == bitcoinScriptTypePqScriptHash {
+				return nil, xerrors.Errorf("legacy input [%d] spends a PQ output: %+v", i, input)
 			}
 		}
 
@@ -657,6 +693,11 @@ func parseVout(vout []*BitcoinTransactionOutput, p2pkhVersionByte byte, optView 
 }
 
 func (o *BitcoinTransactionOutput) ToApiBitcoinTransactionOutput(p2pkhVersionByte byte, optView internal.ParseOptionsView) (*api.BitcoinTransactionOutput, error) {
+	if o.PQ != nil {
+		pqOutput := ZcashPqOutput{Value: o.Value, N: o.N, Format: o.PQ.Format, Scheme: o.PQ.Scheme, Commitment: o.PQ.Commitment}
+		return pqOutput.toApiBitcoinTransactionOutput(optView)
+	}
+
 	value, err := btcutil.NewAmount(o.Value.Value())
 	if err != nil {
 		return nil, xerrors.Errorf("failed to convert value %v to btc amount: %w", o.Value.Value(), err)
@@ -793,6 +834,7 @@ func (v *BitcoinTransactionLit) UnmarshalJSON(input []byte) error {
 
 	v.Identifier = out.Identifier
 	v.Inputs = out.Inputs
+	v.PqInputs = out.PqInputs
 	return nil
 }
 

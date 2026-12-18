@@ -54,8 +54,9 @@ type (
 
 	// parsedInputTx holds a parsed input transaction with an O(1) vout lookup map.
 	parsedInputTx struct {
-		tx      *bitcoin.BitcoinInputTransactionLit
-		voutMap map[uint64]*bitcoin.BitcoinTransactionOutput
+		tx        *bitcoin.BitcoinInputTransactionLit
+		voutMap   map[uint64]*bitcoin.BitcoinTransactionOutput
+		pqVoutMap map[uint64]*bitcoin.ZcashPqOutput
 	}
 )
 
@@ -402,8 +403,8 @@ func (b *bitcoinClient) getInputTransactions(
 func collectInputTransactionIDs(transactions []*bitcoin.BitcoinTransactionLit) []string {
 	seen := make(map[string]bool)
 	var ids []string
-	for _, tx := range transactions {
-		for _, input := range tx.Inputs {
+	add := func(inputs []*bitcoin.BitcoinTransactionInputLit) {
+		for _, input := range inputs {
 			txID := input.Identifier.Value()
 			// coinbase transaction does not have txid
 			if txID != "" && !seen[txID] {
@@ -411,6 +412,10 @@ func collectInputTransactionIDs(transactions []*bitcoin.BitcoinTransactionLit) [
 				ids = append(ids, txID)
 			}
 		}
+	}
+	for _, tx := range transactions {
+		add(tx.Inputs)
+		add(tx.PqInputs)
 	}
 	return ids
 }
@@ -510,26 +515,37 @@ func parseInputTransactions(rawMap map[string][]byte) (map[string]*parsedInputTx
 		if tx.TxId.Value() == "" {
 			return nil, xerrors.Errorf("failed to validate input transaction %s: txid is required", txID)
 		}
-		if len(tx.Vout) == 0 {
+		// A Zcash v7 transaction may have PQ outputs only.
+		if len(tx.Vout) == 0 && len(tx.PqVout) == 0 {
 			return nil, xerrors.Errorf("failed to validate input transaction %s: vout must have at least 1 element", txID)
 		}
 		vm := make(map[uint64]*bitcoin.BitcoinTransactionOutput, len(tx.Vout))
 		for _, o := range tx.Vout {
 			vm[o.N.Value()] = o
 		}
-		parsed[txID] = &parsedInputTx{tx: &tx, voutMap: vm}
+		var pqm map[uint64]*bitcoin.ZcashPqOutput
+		if len(tx.PqVout) > 0 {
+			pqm = make(map[uint64]*bitcoin.ZcashPqOutput, len(tx.PqVout))
+			for _, o := range tx.PqVout {
+				pqm[o.N.Value()] = o
+			}
+		}
+		parsed[txID] = &parsedInputTx{tx: &tx, voutMap: vm, pqVoutMap: pqm}
 	}
 	return parsed, nil
 }
 
 // buildInputTransactionResults assembles per-vin filtered results with
-// marshal caching to avoid redundant work for shared (txid, vout) pairs.
+// marshal caching to avoid redundant work for shared (txid, vout) pairs. A
+// transaction's group holds the outputs its legacy inputs spend, then those
+// its Zcash PQ inputs spend.
 func buildInputTransactionResults(
 	transactions []*bitcoin.BitcoinTransactionLit,
 	parsedCache map[string]*parsedInputTx,
 	blockHash string,
 ) ([][][]byte, error) {
-	// Build results, caching marshalled (txid, voutIndex) pairs.
+	// Build results, caching marshalled (txid, voutIndex) pairs. Legacy and PQ
+	// outputs of one transaction share an index space, so the keys never clash.
 	marshalCache := make(map[string][]byte)
 	results := make([][][]byte, len(transactions))
 	for index, tx := range transactions {
@@ -539,51 +555,86 @@ func buildInputTransactionResults(
 			continue
 		}
 
-		inputTransactions := make([][]byte, len(tx.Inputs))
-		for inputIndex, input := range tx.Inputs {
-			inputID := input.Identifier.Value()
-			voutIdx := input.Vout.Value()
-			cacheKey := inputID + ":" + strconv.FormatUint(voutIdx, 10)
-
-			if cached, ok := marshalCache[cacheKey]; ok {
-				inputTransactions[inputIndex] = cached
-				continue
-			}
-
-			parsed, ok := parsedCache[inputID]
-			if !ok {
-				return nil, xerrors.Errorf(
-					"input transaction id not found in map (blockHash=%s, transactionID=%v, inputTransactionID=%v)",
-					blockHash, tx.Identifier, inputID,
-				)
-			}
-
-			output, ok := parsed.voutMap[voutIdx]
-			if !ok {
-				return nil, xerrors.Errorf(
-					"vout not found (blockHash=%s, transactionID=%v, inputTransactionID=%v, voutIndex=%d)",
-					blockHash, tx.Identifier, inputID, voutIdx,
-				)
-			}
-
-			filtered := bitcoin.BitcoinInputTransactionLit{
-				TxId: parsed.tx.TxId,
-				Vout: []*bitcoin.BitcoinTransactionOutput{output},
-			}
-			data, err := json.Marshal(&filtered)
+		inputTransactions := make([][]byte, 0, len(tx.Inputs)+len(tx.PqInputs))
+		for _, input := range tx.Inputs {
+			data, err := marshalSpentOutput(marshalCache, parsedCache, blockHash, tx, input, false)
 			if err != nil {
-				return nil, xerrors.Errorf(
-					"failed to marshal filtered input transaction (blockHash=%s, inputTransactionID=%v, voutIndex=%d): %w",
-					blockHash, inputID, voutIdx, err,
-				)
+				return nil, err
 			}
-
-			marshalCache[cacheKey] = data
-			inputTransactions[inputIndex] = data
+			inputTransactions = append(inputTransactions, data)
+		}
+		for _, input := range tx.PqInputs {
+			data, err := marshalSpentOutput(marshalCache, parsedCache, blockHash, tx, input, true)
+			if err != nil {
+				return nil, err
+			}
+			inputTransactions = append(inputTransactions, data)
 		}
 		results[index] = inputTransactions
 	}
 	return results, nil
+}
+
+// marshalSpentOutput returns the filtered input transaction for one input:
+// the spending input's previous transaction with only the output it spends.
+func marshalSpentOutput(
+	marshalCache map[string][]byte,
+	parsedCache map[string]*parsedInputTx,
+	blockHash string,
+	tx *bitcoin.BitcoinTransactionLit,
+	input *bitcoin.BitcoinTransactionInputLit,
+	pq bool,
+) ([]byte, error) {
+	inputID := input.Identifier.Value()
+	voutIdx := input.Vout.Value()
+	cacheKey := inputID + ":" + strconv.FormatUint(voutIdx, 10)
+
+	if cached, ok := marshalCache[cacheKey]; ok {
+		return cached, nil
+	}
+
+	parsed, ok := parsedCache[inputID]
+	if !ok {
+		return nil, xerrors.Errorf(
+			"input transaction id not found in map (blockHash=%s, transactionID=%v, inputTransactionID=%v)",
+			blockHash, tx.Identifier, inputID,
+		)
+	}
+
+	var output *bitcoin.BitcoinTransactionOutput
+	if pq {
+		pqOutput, ok := parsed.pqVoutMap[voutIdx]
+		if !ok {
+			return nil, xerrors.Errorf(
+				"pqvout not found (blockHash=%s, transactionID=%v, inputTransactionID=%v, voutIndex=%d)",
+				blockHash, tx.Identifier, inputID, voutIdx,
+			)
+		}
+		output = pqOutput.SpentOutput()
+	} else {
+		output, ok = parsed.voutMap[voutIdx]
+		if !ok {
+			return nil, xerrors.Errorf(
+				"vout not found (blockHash=%s, transactionID=%v, inputTransactionID=%v, voutIndex=%d)",
+				blockHash, tx.Identifier, inputID, voutIdx,
+			)
+		}
+	}
+
+	filtered := bitcoin.BitcoinInputTransactionLit{
+		TxId: parsed.tx.TxId,
+		Vout: []*bitcoin.BitcoinTransactionOutput{output},
+	}
+	data, err := json.Marshal(&filtered)
+	if err != nil {
+		return nil, xerrors.Errorf(
+			"failed to marshal filtered input transaction (blockHash=%s, inputTransactionID=%v, voutIndex=%d): %w",
+			blockHash, inputID, voutIdx, err,
+		)
+	}
+
+	marshalCache[cacheKey] = data
+	return data, nil
 }
 
 func (b *bitcoinClient) getBlockHashesByHeights(ctx context.Context, from uint64, to uint64) ([]string, error) {
