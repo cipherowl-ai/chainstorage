@@ -142,6 +142,7 @@ type (
 		Hash EthereumHexString `json:"hash"`
 		From EthereumHexString `json:"from"`
 		To   EthereumHexString `json:"to"`
+		Type EthereumQuantity  `json:"type"`
 	}
 
 	// Used by the custom unmarshaler of EthereumTransactionLit.
@@ -149,6 +150,7 @@ type (
 		Hash EthereumHexString `json:"hash"`
 		From EthereumHexString `json:"from"`
 		To   EthereumHexString `json:"to"`
+		Type EthereumQuantity  `json:"type"`
 	}
 
 	EthereumTransactionReceipt struct {
@@ -475,6 +477,7 @@ func (v *EthereumTransactionLit) UnmarshalJSON(input []byte) error {
 	v.Hash = out.Hash
 	v.From = out.From
 	v.To = out.To
+	v.Type = out.Type
 	return nil
 }
 
