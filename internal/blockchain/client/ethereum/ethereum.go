@@ -95,6 +95,11 @@ const (
 
 	ethNullAddress = "0x0000000000000000000000000000000000000000"
 
+	// Since the Madhugiri hard fork, Bor puts state-sync transactions in the block body with this type and traces
+	// them like any other transaction. Older ones have type 0 and no block trace.
+	// Ref: https://github.com/0xPolygon/Polygon-Improvement-Proposals/blob/main/PIPs/PIP-74.md
+	polygonStateSyncTxType = 0x7f
+
 	arbitrumNITROUpgradeBlockNumber = 22_207_818
 
 	ethereumBatchSize                = 5
@@ -1434,9 +1439,11 @@ func (c *EthereumClient) getNumTraces(transactions []*ethereum.EthereumTransacti
 	if numTraces == 0 {
 		return numTraces
 	}
+	last := transactions[numTraces-1]
 	if c.config.Chain.Blockchain == common.Blockchain_BLOCKCHAIN_POLYGON &&
-		transactions[len(transactions)-1].From == ethNullAddress &&
-		transactions[len(transactions)-1].To == ethNullAddress {
+		last.From == ethNullAddress &&
+		last.To == ethNullAddress &&
+		last.Type.Value() != polygonStateSyncTxType {
 		// Keep the result same as TraceBlockByHash
 		// In this case the last transactions will be ignored in TraceBlockByHash
 		// e.g., https://polygonscan.com/block/2304

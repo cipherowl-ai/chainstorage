@@ -3,6 +3,7 @@ package ethereum
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/suite"
@@ -289,6 +290,83 @@ func (s *polygonClientTestSuite) TestPolygonTest_GetBlockByHeight_TransactionWit
 	require.Equal(1, len(blobdata.TransactionTraces))
 	for _, transactionTrace := range blobdata.TransactionTraces {
 		require.Equal(fixtureTransactionTrace, string(transactionTrace))
+	}
+}
+
+func (s *polygonClientTestSuite) TestPolygonTest_GetBlockByHeight_TypedStateSyncOnly_WithoutBestEffort() {
+	s.testTypedStateSyncTransaction(80178352)
+}
+
+func (s *polygonClientTestSuite) TestPolygonTest_GetBlockByHeight_TypedStateSyncOnly_WithBestEffort() {
+	s.testTypedStateSyncTransaction(80178352, internal.WithBestEffort())
+}
+
+func (s *polygonClientTestSuite) TestPolygonTest_GetBlockByHeight_TypedStateSyncLast_WithoutBestEffort() {
+	s.testTypedStateSyncTransaction(80176800)
+}
+
+func (s *polygonClientTestSuite) TestPolygonTest_GetBlockByHeight_TypedStateSyncLast_WithBestEffort() {
+	s.testTypedStateSyncTransaction(80176800, internal.WithBestEffort())
+}
+
+// testTypedStateSyncTransaction uses real mainnet blocks after the Madhugiri hard fork, which end with a typed
+// state-sync transaction that has its own trace. Block 80178352 is complete. Block 80176800 is cut to its last two
+// transactions to keep the fixtures small.
+func (s *polygonClientTestSuite) testTypedStateSyncTransaction(height uint64, opts ...internal.ClientOption) {
+	require := testutil.Require(s.T())
+
+	readFixture := func(name string) json.RawMessage {
+		return fixtures.MustReadFile(fmt.Sprintf("client/polygon/polygon_state_sync_%s_%d.json", name, height))
+	}
+	blockResponse := readFixture("block")
+	blockTraceResponse := readFixture("traces")
+
+	var receipts []json.RawMessage
+	require.NoError(json.Unmarshal(readFixture("receipts"), &receipts))
+	var traces []struct {
+		TxHash string          `json:"txHash"`
+		Result json.RawMessage `json:"result"`
+	}
+	require.NoError(json.Unmarshal(blockTraceResponse, &traces))
+	require.Equal(len(receipts), len(traces))
+
+	traceByHash := make(map[string]json.RawMessage, len(traces))
+	for _, trace := range traces {
+		traceByHash[trace.TxHash] = trace.Result
+	}
+
+	s.rpcClient.EXPECT().Call(
+		gomock.Any(), gomock.Any(), gomock.Any(),
+	).
+		AnyTimes().
+		DoAndReturn(func(ctx context.Context, method *jsonrpc.RequestMethod, params jsonrpc.Params, opts ...jsonrpc.Option) (*jsonrpc.Response, error) {
+			switch method {
+			case ethGetBlockByNumberMethod:
+				return &jsonrpc.Response{Result: blockResponse}, nil
+			case ethTraceBlockByHashMethod:
+				return &jsonrpc.Response{Result: blockTraceResponse}, nil
+			case ethTraceTransactionMethod:
+				return &jsonrpc.Response{Result: traceByHash[params[0].(string)]}, nil
+			default:
+				return nil, xerrors.Errorf("unknown method: %v", method)
+			}
+		})
+
+	receiptResponses := make([]*jsonrpc.Response, len(receipts))
+	for i, receipt := range receipts {
+		receiptResponses[i] = &jsonrpc.Response{Result: receipt}
+	}
+	s.rpcClient.EXPECT().BatchCall(
+		gomock.Any(), ethGetTransactionReceiptMethod, gomock.Any(),
+	).Return(receiptResponses, nil)
+
+	block, err := s.client.GetBlockByHeight(context.Background(), tag, height, opts...)
+	require.NoError(err)
+
+	actual := block.GetEthereum().GetTransactionTraces()
+	require.Equal(len(traces), len(actual))
+	for i, trace := range traces {
+		require.JSONEq(string(trace.Result), string(actual[i]))
 	}
 }
 
