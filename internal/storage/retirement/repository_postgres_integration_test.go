@@ -14,6 +14,7 @@ import (
 
 	"github.com/coinbase/chainstorage/internal/config"
 	metapostgres "github.com/coinbase/chainstorage/internal/storage/metastorage/postgres"
+	"github.com/coinbase/chainstorage/protos/coinbase/c3/common"
 	api "github.com/coinbase/chainstorage/protos/coinbase/chainstorage"
 )
 
@@ -722,6 +723,17 @@ func TestIntegrationPostgresRepositorySelectsOnlyWriteStorageGenerationCohorts(t
 		EligibleAt:            dueV2[0].EligibleAt,
 	}}, dueV2, "mixed and legacy rows sharing the same object key must not merge into the v2 cohort")
 
+	// Solana's bounded path must agree on the same mixed-generation rows,
+	// including the pending manifest from the other bucket.
+	solana := NewPostgresRepositoryForNetwork(db, common.Network_NETWORK_SOLANA_MAINNET)
+	pendingBounded, dueBounded, next, err := solana.ListRetentionCohorts(
+		ctx, v2Bucket, "v2", tag, startHeight, startHeight+4, now, 10, DueCohortCursor{},
+	)
+	require.NoError(err)
+	require.Empty(pendingBounded)
+	require.Equal(dueV2, dueBounded)
+	require.True(next.IsZero())
+
 	pendingLegacy, dueLegacy, _, err := repo.ListRetentionCohorts(
 		ctx,
 		integrationRetentionBucket,
@@ -822,6 +834,51 @@ func TestIntegrationPostgresRepositorySelectsOnlyWriteStorageGenerationCohorts(t
 	require.NoError(err)
 	require.False(hasMore)
 	require.Empty(completed, "mixed rows must not be reselected after native-v2 retention finishes")
+
+	// Check the candidate page itself. Expansion rechecks repairs and
+	// deadlines, which would otherwise mask a broken candidate predicate.
+	var nonNullable int
+	require.NoError(db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM pg_attribute
+		WHERE attrelid IN ('block_consolidation_shadow'::regclass, 'block_single_block_retention'::regclass)
+			AND attname IN ('height', 'block_metadata_id') AND attnotnull AND NOT attisdropped`).Scan(&nonNullable))
+	require.Equal(4, nonNullable, "row NOT IN requires non-null pairs on both sides")
+
+	repairKey, mixedKey := sharedKey+"-repair", sharedKey+"-mixed"
+	firstKey, lastKey := sharedKey+"-first", sharedKey+"-last"
+	seed(startHeight+4, repairKey, "v2", "v2", "v2")
+	seed(startHeight+5, mixedKey, "v2", "v2", "v2")
+	futureID := seed(startHeight+6, mixedKey, "v2", "v2", "v2")
+	seed(startHeight+7, firstKey, "v2", "v2", "v2")
+	seed(startHeight+8, lastKey, "v2", "v2", "v2")
+	seed(startHeight+9, sharedKey+"-outside", "v2", "v2", "v2")
+
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(err)
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.ExecContext(ctx, `UPDATE block_consolidation_shadow
+		SET single_block_delete_after = $2 WHERE block_metadata_id = $1`, futureID, now.Add(time.Hour))
+	require.NoError(err)
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO cscb_repair_manifest (tag, state, bucket, old_consolidated_object_key_main,
+			start_height, end_height, canonical_block_count, total_block_count, row_set_sha256)
+		VALUES ($1, 'preparing', $2, $3, $4, $5, 1, 1, $6)`,
+		tag, v2Bucket, repairKey, startHeight+4, startHeight+5, strings.Repeat("a", 64))
+	require.NoError(err)
+
+	for _, candidateRepo := range []*PostgresRepository{repo, solana} {
+		after := DueCohortCursor{}
+		for _, expected := range [][]string{{firstKey, lastKey}, {lastKey}} {
+			recorder := &recordingCohortQuerier{}
+			_, _, err = candidateRepo.listDueRetentionCohorts(ctx, recorder, "v2", tag, startHeight, startHeight+9, now, 10, after)
+			require.ErrorIs(err, errRecordingQuerier)
+			var keys pq.StringArray
+			require.NoError(tx.QueryRowContext(ctx, "SELECT ARRAY(SELECT consolidated_object_key_main FROM ("+
+				recorder.query+") candidates)", recorder.args...).Scan(&keys))
+			require.Equal(expected, []string(keys))
+			after = DueCohortCursor{StartHeight: startHeight + 7, ObjectKey: firstKey}
+		}
+	}
 }
 
 // TestIntegrationPostgresRepositoryOrdersBoundedSelectionByHeight seeds three

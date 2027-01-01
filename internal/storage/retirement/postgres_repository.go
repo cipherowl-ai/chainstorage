@@ -12,6 +12,7 @@ import (
 	"golang.org/x/xerrors"
 
 	"github.com/coinbase/chainstorage/internal/storage/retirementlock"
+	"github.com/coinbase/chainstorage/protos/coinbase/c3/common"
 	api "github.com/coinbase/chainstorage/protos/coinbase/chainstorage"
 )
 
@@ -119,11 +120,17 @@ const metadataRowByIDFrom = `
 	LEFT JOIN block_single_block_retention retirement ON retirement.block_metadata_id = bm.id`
 
 type PostgresRepository struct {
-	db *sql.DB
+	db      *sql.DB
+	network common.Network
 }
 
 func NewPostgresRepository(db *sql.DB) *PostgresRepository {
 	return &PostgresRepository{db: db}
+}
+
+// NewPostgresRepositoryForNetwork enables network-specific retention query plans.
+func NewPostgresRepositoryForNetwork(db *sql.DB, network common.Network) *PostgresRepository {
+	return &PostgresRepository{db: db, network: network}
 }
 
 func (r *PostgresRepository) ListMetadataRows(ctx context.Context, tag uint32, startHeight uint64, endHeight uint64, limit uint64) ([]MetadataRow, error) {

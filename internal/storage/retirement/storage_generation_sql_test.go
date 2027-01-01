@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/coinbase/chainstorage/protos/coinbase/c3/common"
 )
 
 // generationDueIndexMigration defines the generation-aware due index that the
@@ -102,7 +104,7 @@ func TestDueCohortQueryBindsGenerationOnlyWhenReferenced(t *testing.T) {
 	require := require.New(t)
 	for _, generation := range []string{"v2", ""} {
 		recorder := &recordingCohortQuerier{}
-		_, _, err := listDueRetentionCohorts(
+		_, _, err := NewPostgresRepository(nil).listDueRetentionCohorts(
 			context.Background(), recorder, generation, 2, 0, 0, time.Now().UTC(), 10, DueCohortCursor{},
 		)
 		// The recorder never returns rows; the query text and bound arguments
@@ -121,6 +123,59 @@ func TestDueCohortQueryBindsGenerationOnlyWhenReferenced(t *testing.T) {
 		}
 		require.Equal(highest, len(recorder.args),
 			"generation=%q must bind exactly the placeholders the query references", generation)
+	}
+}
+
+func TestSolanaBoundedCandidatePlan(t *testing.T) {
+	solana := NewPostgresRepositoryForNetwork(nil, common.Network_NETWORK_SOLANA_MAINNET)
+	const start = 485_570_000
+	cutoff := time.Unix(1798761900, 0).UTC()
+	for _, tc := range []struct {
+		name        string
+		repo        *PostgresRepository
+		generation  string
+		end         uint64
+		boundedPlan bool
+	}{
+		{"full window", solana, "v2", start + 250_000, true},
+		{"single height", solana, "v2", start + 1, true},
+		{"unbounded", solana, "v2", 0, false},
+		{"empty", solana, "v2", start, false},
+		{"reversed", solana, "v2", start - 1, false},
+		{"oversized", solana, "v2", start + 250_001, false},
+		{"legacy", solana, "", start + 1, false},
+		{"other generation", solana, "v1", start + 1, false},
+		{"unspecified", NewPostgresRepository(nil), "v2", start + 1, false},
+		{"testnet", NewPostgresRepositoryForNetwork(nil, common.Network_NETWORK_SOLANA_TESTNET), "v2", start + 1, false},
+		{"other chain", NewPostgresRepositoryForNetwork(nil, common.Network_NETWORK_ETHEREUM_MAINNET), "v2", start + 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := &recordingCohortQuerier{}
+			after := DueCohortCursor{StartHeight: start, ObjectKey: "previous"}
+			_, _, err := tc.repo.listDueRetentionCohorts(context.Background(), recorder, tc.generation, 2, start, tc.end, cutoff, 2, after)
+			require.ErrorIs(t, err, errRecordingQuerier)
+			query := strings.Join(strings.Fields(recorder.query), " ")
+			where, having, ok := strings.Cut(query, "HAVING MAX(shadow.single_block_delete_after) <= $5")
+			require.True(t, ok)
+			if !tc.boundedPlan {
+				require.NotContains(t, where, "OFFSET 0")
+				require.Contains(t, where, "retention.tag = shadow.tag")
+				require.Contains(t, where, "retention.height = shadow.height")
+				require.Contains(t, where, "retention.block_metadata_id = shadow.block_metadata_id")
+				require.Contains(t, where, "repair.tag = shadow.tag")
+				return
+			}
+			require.Contains(t, where, "WHERE tag = $1 AND height >= $2 AND height < $3 ORDER BY height OFFSET 0")
+			require.Contains(t, where, "(shadow.height, shadow.block_metadata_id) NOT IN ( SELECT height, block_metadata_id")
+			require.Contains(t, where, "FROM block_single_block_retention WHERE tag = $1 AND height >= $2 AND height < $3")
+			require.Contains(t, where, "state IN ("+pendingRetirementStatesSQL+")")
+			require.NotContains(t, where, "cscb_repair_manifest")
+			require.Contains(t, having, "FROM cscb_repair_manifest repair WHERE repair.tag = $1")
+			require.Contains(t, having, "repair.old_consolidated_object_key_main = shadow.consolidated_object_key_main")
+			require.Contains(t, having, "repair.new_consolidated_object_key_main = shadow.consolidated_object_key_main")
+			require.Contains(t, having, "(MIN(shadow.height), shadow.consolidated_object_key_main) > ($7::BIGINT, $8)")
+			require.Equal(t, []any{uint32(2), uint64(start), tc.end, 2, cutoff, "v2", int64(start), "previous"}, recorder.args)
+		})
 	}
 }
 
