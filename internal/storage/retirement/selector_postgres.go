@@ -10,6 +10,7 @@ import (
 
 	"golang.org/x/xerrors"
 
+	"github.com/coinbase/chainstorage/protos/coinbase/c3/common"
 	api "github.com/coinbase/chainstorage/protos/coinbase/chainstorage"
 )
 
@@ -98,7 +99,7 @@ func (r *PostgresRepository) ListRetentionCohorts(
 	if err != nil {
 		return nil, nil, DueCohortCursor{}, err
 	}
-	due, nextCursor, err := listDueRetentionCohorts(
+	due, nextCursor, err := r.listDueRetentionCohorts(
 		ctx,
 		tx,
 		storageGeneration,
@@ -245,7 +246,7 @@ func (r *PostgresRepository) ListDueRetentionCohorts(
 	if r == nil || r.db == nil {
 		return nil, DueCohortCursor{}, xerrors.New("postgres db is required")
 	}
-	return listDueRetentionCohorts(
+	return r.listDueRetentionCohorts(
 		ctx,
 		r.db,
 		storageGeneration,
@@ -256,6 +257,80 @@ func (r *PostgresRepository) ListDueRetentionCohorts(
 		limit,
 		after,
 	)
+}
+
+// dueRetentionCandidateTemplate builds statement 1 only. Preserve the existing
+// plan for unbounded searches and networks with different shadow distributions.
+func (r *PostgresRepository) dueRetentionCandidateTemplate(generation string, start, end uint64) string {
+	const maxSolanaWindow = 250_000
+	const groupBy = `
+		GROUP BY shadow.consolidated_object_key_main
+		HAVING MAX(shadow.single_block_delete_after) <= $5`
+	const excludeRepair = `
+			AND NOT EXISTS (
+				SELECT 1
+				FROM cscb_repair_manifest repair
+				WHERE repair.tag = %s
+					AND repair.state <> 'completed'
+					AND (
+						repair.old_consolidated_object_key_main = shadow.consolidated_object_key_main
+						OR repair.new_consolidated_object_key_main = shadow.consolidated_object_key_main
+					)
+			)`
+	source := "block_consolidation_shadow"
+	excludePending := `AND NOT EXISTS (
+				SELECT 1
+				FROM block_single_block_retention retention
+				WHERE retention.tag = shadow.tag
+					AND retention.height = shadow.height
+					AND retention.block_metadata_id = shadow.block_metadata_id
+					AND retention.state IN (` + pendingRetirementStatesSQL + `)
+			)`
+	grouping := fmt.Sprintf(excludeRepair, "shadow.tag") + groupBy
+	if r.network == common.Network_NETWORK_SOLANA_MAINNET && generation == "v2" && end > start && end-start <= maxSolanaWindow {
+		// On Solana the planner can estimate one eligible row and rescan the
+		// tag's pending index for each of thousands of rows. Keep the height
+		// range inside the OFFSET 0 barrier so outer eligibility predicates
+		// cannot steer the scan to the generation/deadline index.
+		source = `(
+			SELECT tag, height, block_metadata_id, consolidated_object_key_main,
+				single_block_delete_after, validated_at, single_block_object_deleted_at,
+				single_block_object_key_main, single_block_storage_generation, consolidated_storage_generation
+			FROM block_consolidation_shadow
+			WHERE tag = $1 AND height >= $2 AND height < $3
+			ORDER BY height OFFSET 0
+		)`
+		// Both (height, block_metadata_id) pairs are NOT NULL. A bounded,
+		// uncorrelated subquery lets PostgreSQL hash the pending set once.
+		excludePending = `AND (shadow.height, shadow.block_metadata_id) NOT IN (
+				SELECT height, block_metadata_id
+				FROM block_single_block_retention
+				WHERE tag = $1 AND height >= $2 AND height < $3
+					AND state IN (` + pendingRetirementStatesSQL + `)
+			)`
+		// A repair depends only on the fixed tag and the grouped object key.
+		grouping = groupBy + fmt.Sprintf(excludeRepair, "$1")
+	}
+
+	return `
+		SELECT
+			shadow.consolidated_object_key_main,
+			MIN(shadow.single_block_delete_after) AS eligible_at,
+			MIN(shadow.height) AS candidate_start_height
+		FROM ` + source + ` shadow
+		WHERE shadow.tag = $1
+			AND shadow.validated_at IS NOT NULL
+			AND shadow.single_block_delete_after IS NOT NULL
+			AND shadow.single_block_object_deleted_at IS NULL
+			AND shadow.single_block_object_key_main IS NOT NULL
+			AND shadow.single_block_object_key_main <> ''
+			AND shadow.consolidated_object_key_main IS NOT NULL
+			AND shadow.consolidated_object_key_main <> ''
+			AND %s
+			AND ($3::BIGINT = 0 OR (shadow.height >= $2 AND shadow.height < $3))
+			` + excludePending + grouping + `%s
+		ORDER BY %s
+		LIMIT $4`
 }
 
 // listDueRetentionCohorts derives every cohort's bounds and row count from
@@ -282,8 +357,8 @@ func (r *PostgresRepository) ListDueRetentionCohorts(
 //     or without a MATERIALIZED fence, and the representative EXISTS against
 //     an aggregated column plans as a semi-join over a full scan.
 //
-// Statement 1 (candidates) aggregates shadow-only predicates plus the per-row
-// pending anti-join — 0.37-0.54s per 200k window across six prepared
+// Statement 1 (candidates) aggregates shadow-only predicates and excludes
+// pending rows — 0.37-0.54s per 200k Robinhood window across six prepared
 // executions. Statement 2 (expansion) runs once per candidate, pinned to the
 // cohort's object key so the only sane driver is the object-key hash index —
 // 55-67ms warm per cohort. Its joins carry the enumerable-rows contract with
@@ -301,7 +376,7 @@ func (r *PostgresRepository) ListDueRetentionCohorts(
 // re-proves every row (applyCandidate -> revalidateMetadataAndCSCB) before
 // anything irreversible, and reconcileManifest absorbs cohorts left partially
 // pending by a crash.
-func listDueRetentionCohorts(
+func (r *PostgresRepository) listDueRetentionCohorts(
 	ctx context.Context,
 	db retentionCohortQuerier,
 	storageGeneration string,
@@ -315,52 +390,9 @@ func listDueRetentionCohorts(
 	if limit <= 0 {
 		return nil, DueCohortCursor{}, nil
 	}
-	// STATEMENT 1 — candidate discovery. Shadow-only per-row predicates plus
-	// the pending anti-join, aggregated per consolidated object. This shape is
-	// measured planner-robust under the extended protocol (PREPARE/EXECUTE x6
-	// on robinhood-mainnet prod: 0.37-0.54s per 200k window); adding the
-	// canonical/metadata joins to it is NOT — the planner flips its driver to
-	// the due-generation index and scans the entire multi-million-row due
-	// backlog per tick (measured: statement timeout), which is why enumerable
-	// bounds are computed by the per-cohort second statement instead.
-	candidateTemplate := `
-		SELECT
-			shadow.consolidated_object_key_main,
-			MIN(shadow.single_block_delete_after) AS eligible_at,
-			MIN(shadow.height) AS candidate_start_height
-		FROM block_consolidation_shadow shadow
-		WHERE shadow.tag = $1
-			AND shadow.validated_at IS NOT NULL
-			AND shadow.single_block_delete_after IS NOT NULL
-			AND shadow.single_block_object_deleted_at IS NULL
-			AND shadow.single_block_object_key_main IS NOT NULL
-			AND shadow.single_block_object_key_main <> ''
-			AND shadow.consolidated_object_key_main IS NOT NULL
-			AND shadow.consolidated_object_key_main <> ''
-			AND %s
-			AND ($3::BIGINT = 0 OR (shadow.height >= $2 AND shadow.height < $3))
-			AND NOT EXISTS (
-				SELECT 1
-				FROM block_single_block_retention retention
-				WHERE retention.tag = shadow.tag
-					AND retention.height = shadow.height
-					AND retention.block_metadata_id = shadow.block_metadata_id
-					AND retention.state IN (` + pendingRetirementStatesSQL + `)
-			)
-			AND NOT EXISTS (
-				SELECT 1
-				FROM cscb_repair_manifest repair
-				WHERE repair.tag = shadow.tag
-					AND repair.state <> 'completed'
-					AND (
-						repair.old_consolidated_object_key_main = shadow.consolidated_object_key_main
-						OR repair.new_consolidated_object_key_main = shadow.consolidated_object_key_main
-					)
-			)
-		GROUP BY shadow.consolidated_object_key_main
-		HAVING MAX(shadow.single_block_delete_after) <= $5%s
-		ORDER BY %s
-		LIMIT $4`
+	// Statement 1 discovers raw object keys. Keep canonical/metadata joins
+	// in the per-key expansion below, outside the candidate scan.
+	candidateTemplate := r.dueRetentionCandidateTemplate(storageGeneration, startHeight, endHeight)
 	genMatch := storageGenerationMatch(
 		storageGeneration,
 		"$6",

@@ -459,7 +459,7 @@ func (a *SingleBlockRetention) getComponents(
 	if db == nil {
 		return nil, nil, xerrors.New("single-block retention Postgres pool returned a nil database")
 	}
-	repo := retirement.NewPostgresRepository(db)
+	repo := retirement.NewPostgresRepositoryForNetwork(db, a.config.Network())
 	a.selector = retirement.NewSelector(repo)
 	// Heartbeat from the planner's row/version loops so the configured
 	// activity heartbeat timeout bounds destructive work and Temporal can

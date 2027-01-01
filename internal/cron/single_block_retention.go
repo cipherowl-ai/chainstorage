@@ -1102,7 +1102,7 @@ func (t *singleBlockRetentionTask) newPostgresSelector(ctx context.Context) (*re
 	if db == nil {
 		return nil, xerrors.New("single_block_retention cron Postgres pool returned a nil database")
 	}
-	return retirement.NewSelector(retirement.NewPostgresRepository(db)), nil
+	return retirement.NewSelector(retirement.NewPostgresRepositoryForNetwork(db, t.config.Network())), nil
 }
 
 func isProductionRetentionCronEnvironment(env config.Env) bool {
