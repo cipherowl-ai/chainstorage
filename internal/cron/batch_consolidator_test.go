@@ -2,6 +2,7 @@ package cron
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -16,11 +17,14 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
 
+	"github.com/coinbase/chainstorage/internal/blockchain/parser"
 	"github.com/coinbase/chainstorage/internal/cadence"
 	"github.com/coinbase/chainstorage/internal/config"
+	"github.com/coinbase/chainstorage/internal/storage"
 	"github.com/coinbase/chainstorage/internal/storage/metastorage"
 	metastoragemocks "github.com/coinbase/chainstorage/internal/storage/metastorage/mocks"
 	"github.com/coinbase/chainstorage/internal/utils/fxparams"
+	"github.com/coinbase/chainstorage/internal/utils/testutil"
 	"github.com/coinbase/chainstorage/internal/utils/timesource"
 	workflowpkg "github.com/coinbase/chainstorage/internal/workflow"
 	api "github.com/coinbase/chainstorage/protos/coinbase/chainstorage"
@@ -61,8 +65,9 @@ func TestBatchConsolidatorCronStartsFullWindowAutoConsolidateWorkflow(t *testing
 		GetLatestBlock(gomock.Any(), tag).
 		Return(&api.BlockMetadata{Tag: tag, Height: 5_000}, nil)
 	metaStorage.EXPECT().
-		GetFirstBlockMissingConsolidationShadow(gomock.Any(), tag, uint64(1_000), uint64(4_901)).
+		GetFirstUnconsolidatedBlockHeight(gomock.Any(), tag, uint64(1_000), uint64(4_901)).
 		Return(uint64(3_500), true, nil)
+	expectFullCronWindow(metaStorage, tag, 3_000)
 
 	require.NoError(t, task.Run(context.Background()))
 	require.Len(t, runtime.executions, 1)
@@ -115,8 +120,9 @@ func TestBatchConsolidatorCronRunsToNearestSafeFullWindow(t *testing.T) {
 		GetLatestBlock(gomock.Any(), tag).
 		Return(&api.BlockMetadata{Tag: tag, Height: 20_500}, nil)
 	metaStorage.EXPECT().
-		GetFirstBlockMissingConsolidationShadow(gomock.Any(), tag, uint64(7_000), uint64(20_469)).
+		GetFirstUnconsolidatedBlockHeight(gomock.Any(), tag, uint64(7_000), uint64(20_469)).
 		Return(uint64(7_000), true, nil)
+	expectFullCronWindow(metaStorage, tag, 7_000)
 
 	require.NoError(t, task.Run(context.Background()))
 	require.Len(t, runtime.executions, 1)
@@ -142,8 +148,9 @@ func TestBatchConsolidatorCronPassesWorkflowParallelism(t *testing.T) {
 		GetLatestBlock(gomock.Any(), tag).
 		Return(&api.BlockMetadata{Tag: tag, Height: 5_000}, nil)
 	metaStorage.EXPECT().
-		GetFirstBlockMissingConsolidationShadow(gomock.Any(), tag, uint64(1_000), uint64(4_901)).
+		GetFirstUnconsolidatedBlockHeight(gomock.Any(), tag, uint64(1_000), uint64(4_901)).
 		Return(uint64(3_500), true, nil)
+	expectFullCronWindow(metaStorage, tag, 3_000)
 
 	require.NoError(t, task.Run(context.Background()))
 	require.Len(t, runtime.executions, 1)
@@ -169,7 +176,7 @@ func TestBatchConsolidatorCronWaitsForFullConsolidationWindow(t *testing.T) {
 		GetLatestBlock(gomock.Any(), tag).
 		Return(&api.BlockMetadata{Tag: tag, Height: 2_098}, nil)
 	metaStorage.EXPECT().
-		GetFirstBlockMissingConsolidationShadow(gomock.Any(), tag, uint64(1_000), uint64(1_999)).
+		GetFirstUnconsolidatedBlockHeight(gomock.Any(), tag, uint64(1_000), uint64(1_999)).
 		Return(uint64(1_000), true, nil)
 
 	require.NoError(t, task.Run(context.Background()))
@@ -189,7 +196,7 @@ func TestBatchConsolidatorCronUsesPersistedCursor(t *testing.T) {
 		GetLatestBlock(gomock.Any(), tag).
 		Return(&api.BlockMetadata{Tag: tag, Height: 12_000}, nil)
 	metaStorage.EXPECT().
-		GetFirstBlockMissingConsolidationShadow(gomock.Any(), tag, uint64(1_000), uint64(10_000)).
+		GetFirstUnconsolidatedBlockHeight(gomock.Any(), tag, uint64(1_000), uint64(10_000)).
 		Return(uint64(0), false, nil)
 
 	require.NoError(t, task.Run(context.Background()))
@@ -215,7 +222,7 @@ func TestBatchConsolidatorCronNormalizesCursorShardTail(t *testing.T) {
 		GetLatestBlock(gomock.Any(), tag).
 		Return(&api.BlockMetadata{Tag: tag, Height: 12_000}, nil)
 	metaStorage.EXPECT().
-		GetFirstBlockMissingConsolidationShadow(gomock.Any(), tag, uint64(1_000), uint64(9_500)).
+		GetFirstUnconsolidatedBlockHeight(gomock.Any(), tag, uint64(1_000), uint64(9_500)).
 		Return(uint64(0), false, nil)
 
 	require.NoError(t, task.Run(context.Background()))
@@ -241,8 +248,9 @@ func TestBatchConsolidatorCronRepairsWithinCursorLookback(t *testing.T) {
 		GetLatestBlock(gomock.Any(), tag).
 		Return(&api.BlockMetadata{Tag: tag, Height: 25_000}, nil)
 	metaStorage.EXPECT().
-		GetFirstBlockMissingConsolidationShadow(gomock.Any(), tag, uint64(10_000), uint64(20_000)).
+		GetFirstUnconsolidatedBlockHeight(gomock.Any(), tag, uint64(10_000), uint64(20_000)).
 		Return(uint64(18_500), true, nil)
+	expectFullCronWindow(metaStorage, tag, 18_000)
 
 	require.NoError(t, task.Run(context.Background()))
 	require.Len(t, runtime.executions, 1)
@@ -252,6 +260,84 @@ func TestBatchConsolidatorCronRepairsWithinCursorLookback(t *testing.T) {
 		StartHeight: 18_000,
 		EndHeight:   24_000,
 	}, runtime.executions[0].request)
+}
+
+func TestBatchConsolidatorCronSkipsInvalidCanonicalWindow(t *testing.T) {
+	// Shadow writes can cover every present row despite a gap or broken link.
+	// The auto worker cannot promote such a window.
+	gap := fmt.Errorf("missing canonical height: %w", storage.ErrItemNotFound)
+	blocks := testutil.MakeBlockMetadatasFromStartHeight(18_000, 1_000, 2)
+	blocks[500].ParentHash = "0xdeadbeef"
+	brokenLink := parser.ValidateChain(blocks, nil)
+	require.ErrorIs(t, brokenLink, parser.ErrInvalidChain)
+	for _, tt := range []struct {
+		name       string
+		bootstrap  bool
+		rangeErr   error
+		nextHeight uint64
+		wantStart  uint64
+		wantErr    error
+	}{
+		{name: "resume at cursor", rangeErr: gap, wantStart: 20_000},
+		{name: "bootstrap at next complete window", bootstrap: true, rangeErr: gap, nextHeight: 19_500, wantStart: 19_000},
+		{name: "do not bootstrap a cursor over a gap", bootstrap: true, rangeErr: gap},
+		{name: "repair next full window", rangeErr: gap, nextHeight: 19_500, wantStart: 19_000},
+		{name: "resume at cursor after broken link", rangeErr: brokenLink, wantStart: 20_000},
+		{name: "bootstrap past broken link", bootstrap: true, rangeErr: brokenLink, nextHeight: 19_500, wantStart: 19_000},
+		{name: "empty canonical range", wantStart: 20_000},
+		{name: "propagate read failure", rangeErr: context.DeadlineExceeded, wantErr: context.DeadlineExceeded},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			task, runtime, metaStorage, cfg, ctrl := newBatchConsolidatorCronTask(t)
+			defer ctrl.Finish()
+			// Both searches end at 20,000. For a lookback this is the cursor,
+			// while for bootstrap this is the first height beyond the safe tip.
+			cfg.Cron.BatchConsolidator.StartHeight = 10_000
+			cursor, latest, wantEnd := uint64(20_000), uint64(25_000), uint64(24_000)
+			if tt.bootstrap {
+				cursor, latest, wantEnd = 0, 20_099, 20_000
+			}
+			tag := cfg.GetEffectiveBlockTag(0)
+			metaStorage.EXPECT().
+				GetBlockConsolidationCursor(gomock.Any(), metastorage.BatchConsolidatorAutoConsolidateCursor, tag).
+				Return(cursor, !tt.bootstrap, nil)
+			metaStorage.EXPECT().GetLatestBlock(gomock.Any(), tag).
+				Return(&api.BlockMetadata{Tag: tag, Height: latest}, nil)
+			metaStorage.EXPECT().
+				GetFirstUnconsolidatedBlockHeight(gomock.Any(), tag, uint64(10_000), uint64(20_000)).
+				Return(uint64(18_500), true, nil)
+			metaStorage.EXPECT().
+				GetBlocksByHeightRange(gomock.Any(), tag, uint64(18_000), uint64(19_000)).
+				Return(nil, tt.rangeErr)
+			if tt.wantErr == nil {
+				metaStorage.EXPECT().
+					GetFirstUnconsolidatedBlockHeight(gomock.Any(), tag, uint64(19_000), uint64(20_000)).
+					Return(tt.nextHeight, tt.nextHeight != 0, nil)
+			}
+			if tt.nextHeight != 0 {
+				expectFullCronWindow(metaStorage, tag, 19_000)
+			}
+
+			err := task.Run(context.Background())
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				require.Empty(t, runtime.executions)
+				return
+			}
+			require.NoError(t, err)
+			if tt.wantStart == 0 {
+				require.Empty(t, runtime.executions)
+				return
+			}
+			require.Len(t, runtime.executions, 1)
+			require.Equal(t, &workflowpkg.BatchConsolidatorRequest{
+				Mode:        config.ConsolidationModeAutoConsolidate,
+				Tag:         tag,
+				StartHeight: tt.wantStart,
+				EndHeight:   wantEnd,
+			}, runtime.executions[0].request)
+		})
+	}
 }
 
 func TestBatchConsolidatorCronDoesNotCapAutoConsolidateAtPromotionGate(t *testing.T) {
@@ -269,8 +355,9 @@ func TestBatchConsolidatorCronDoesNotCapAutoConsolidateAtPromotionGate(t *testin
 		GetLatestBlock(gomock.Any(), tag).
 		Return(&api.BlockMetadata{Tag: tag, Height: 5_000}, nil)
 	metaStorage.EXPECT().
-		GetFirstBlockMissingConsolidationShadow(gomock.Any(), tag, uint64(1_000), uint64(4_901)).
+		GetFirstUnconsolidatedBlockHeight(gomock.Any(), tag, uint64(1_000), uint64(4_901)).
 		Return(uint64(1_000), true, nil)
+	expectFullCronWindow(metaStorage, tag, 1_000)
 
 	require.NoError(t, task.Run(context.Background()))
 	require.Len(t, runtime.executions, 1)
@@ -295,14 +382,14 @@ func TestBatchConsolidatorCronWaitsWhenCursorHasNoFullNewWindow(t *testing.T) {
 		GetLatestBlock(gomock.Any(), tag).
 		Return(&api.BlockMetadata{Tag: tag, Height: 2_000}, nil)
 	metaStorage.EXPECT().
-		GetFirstBlockMissingConsolidationShadow(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		GetFirstUnconsolidatedBlockHeight(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		Times(0)
 
 	require.NoError(t, task.Run(context.Background()))
 	require.Empty(t, runtime.executions)
 }
 
-func TestBatchConsolidatorCronBootstrapsCursorWhenNoMissingShadow(t *testing.T) {
+func TestBatchConsolidatorCronBootstrapsCursorWhenAllBlocksConsolidated(t *testing.T) {
 	task, runtime, metaStorage, cfg, ctrl := newBatchConsolidatorCronTask(t)
 	defer ctrl.Finish()
 	cfg.Cron.BatchConsolidator.StartHeight = 1_000
@@ -315,7 +402,7 @@ func TestBatchConsolidatorCronBootstrapsCursorWhenNoMissingShadow(t *testing.T) 
 		GetLatestBlock(gomock.Any(), tag).
 		Return(&api.BlockMetadata{Tag: tag, Height: 12_000}, nil)
 	metaStorage.EXPECT().
-		GetFirstBlockMissingConsolidationShadow(gomock.Any(), tag, uint64(1_000), uint64(11_901)).
+		GetFirstUnconsolidatedBlockHeight(gomock.Any(), tag, uint64(1_000), uint64(11_901)).
 		Return(uint64(0), false, nil)
 	metaStorage.EXPECT().
 		GetBlockConsolidationShadowStats(gomock.Any(), tag, uint64(1_000), uint64(11_000)).
@@ -341,7 +428,7 @@ func TestBatchConsolidatorCronBootstrapsCursorWithSkippedBlocks(t *testing.T) {
 		GetLatestBlock(gomock.Any(), tag).
 		Return(&api.BlockMetadata{Tag: tag, Height: 12_000}, nil)
 	metaStorage.EXPECT().
-		GetFirstBlockMissingConsolidationShadow(gomock.Any(), tag, uint64(1_000), uint64(11_901)).
+		GetFirstUnconsolidatedBlockHeight(gomock.Any(), tag, uint64(1_000), uint64(11_901)).
 		Return(uint64(0), false, nil)
 	metaStorage.EXPECT().
 		GetBlockConsolidationShadowStats(gomock.Any(), tag, uint64(1_000), uint64(11_000)).
@@ -367,7 +454,7 @@ func TestBatchConsolidatorCronDoesNotBootstrapCursorWithoutFullCoverage(t *testi
 		GetLatestBlock(gomock.Any(), tag).
 		Return(&api.BlockMetadata{Tag: tag, Height: 12_000}, nil)
 	metaStorage.EXPECT().
-		GetFirstBlockMissingConsolidationShadow(gomock.Any(), tag, uint64(1_000), uint64(11_901)).
+		GetFirstUnconsolidatedBlockHeight(gomock.Any(), tag, uint64(1_000), uint64(11_901)).
 		Return(uint64(0), false, nil)
 	metaStorage.EXPECT().
 		GetBlockConsolidationShadowStats(gomock.Any(), tag, uint64(1_000), uint64(11_000)).
@@ -388,7 +475,7 @@ func TestBatchConsolidatorCronSkipsWhenBatchConsolidatorWorkflowIsAlreadyOpen(t 
 
 	metaStorage.EXPECT().GetBlockConsolidationCursor(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 	metaStorage.EXPECT().GetLatestBlock(gomock.Any(), gomock.Any()).Times(0)
-	metaStorage.EXPECT().GetFirstBlockMissingConsolidationShadow(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	metaStorage.EXPECT().GetFirstUnconsolidatedBlockHeight(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 
 	require.NoError(t, task.Run(context.Background()))
 	require.Equal(t, "workflow.batch_consolidator", runtime.requestedWorkflowType)
@@ -414,8 +501,9 @@ func TestBatchConsolidatorCronRunsWhileHistoricalBackfillIsOnDedicatedTaskQueue(
 		GetLatestBlock(gomock.Any(), tag).
 		Return(&api.BlockMetadata{Tag: tag, Height: 5_000}, nil)
 	metaStorage.EXPECT().
-		GetFirstBlockMissingConsolidationShadow(gomock.Any(), tag, uint64(1_000), uint64(4_901)).
+		GetFirstUnconsolidatedBlockHeight(gomock.Any(), tag, uint64(1_000), uint64(4_901)).
 		Return(uint64(3_500), true, nil)
+	expectFullCronWindow(metaStorage, tag, 3_000)
 
 	require.NoError(t, task.Run(context.Background()))
 	require.Len(t, runtime.executions, 1)
@@ -434,7 +522,7 @@ func TestBatchConsolidatorCronBlocksHistoricalBackfillOnSharedTaskQueue(t *testi
 
 	metaStorage.EXPECT().GetBlockConsolidationCursor(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 	metaStorage.EXPECT().GetLatestBlock(gomock.Any(), gomock.Any()).Times(0)
-	metaStorage.EXPECT().GetFirstBlockMissingConsolidationShadow(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	metaStorage.EXPECT().GetFirstUnconsolidatedBlockHeight(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 
 	require.NoError(t, task.Run(context.Background()))
 	require.Empty(t, runtime.executions)
@@ -456,7 +544,7 @@ func TestBatchConsolidatorCronStillBlocksAutoWorkflowAfterIgnoringDedicatedBackf
 
 	metaStorage.EXPECT().GetBlockConsolidationCursor(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 	metaStorage.EXPECT().GetLatestBlock(gomock.Any(), gomock.Any()).Times(0)
-	metaStorage.EXPECT().GetFirstBlockMissingConsolidationShadow(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	metaStorage.EXPECT().GetFirstUnconsolidatedBlockHeight(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 
 	require.NoError(t, task.Run(context.Background()))
 	require.Empty(t, runtime.executions)
@@ -469,7 +557,7 @@ func TestBatchConsolidatorCronRequiresAutoConsolidateMode(t *testing.T) {
 
 	metaStorage.EXPECT().GetBlockConsolidationCursor(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 	metaStorage.EXPECT().GetLatestBlock(gomock.Any(), gomock.Any()).Times(0)
-	metaStorage.EXPECT().GetFirstBlockMissingConsolidationShadow(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	metaStorage.EXPECT().GetFirstUnconsolidatedBlockHeight(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 
 	err := task.Run(context.Background())
 	require.Error(t, err)
@@ -484,12 +572,18 @@ func TestBatchConsolidatorCronRejectsInvalidWorkflowParallelism(t *testing.T) {
 
 	metaStorage.EXPECT().GetBlockConsolidationCursor(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 	metaStorage.EXPECT().GetLatestBlock(gomock.Any(), gomock.Any()).Times(0)
-	metaStorage.EXPECT().GetFirstBlockMissingConsolidationShadow(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	metaStorage.EXPECT().GetFirstUnconsolidatedBlockHeight(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 
 	err := task.Run(context.Background())
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "workflow_parallelism(21) exceeds max(20)")
 	require.Empty(t, runtime.executions)
+}
+
+func expectFullCronWindow(metaStorage *metastoragemocks.MockMetaStorage, tag uint32, start uint64) {
+	metaStorage.EXPECT().
+		GetBlocksByHeightRange(gomock.Any(), tag, start, start+1_000).
+		Return(testutil.MakeBlockMetadatasFromStartHeight(start, 1_000, tag), nil)
 }
 
 func newBatchConsolidatorCronTask(t *testing.T) (*batchConsolidatorTask, *batchConsolidatorCronRuntime, *metastoragemocks.MockMetaStorage, *config.Config, *gomock.Controller) {

@@ -11,8 +11,10 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/xerrors"
 
+	"github.com/coinbase/chainstorage/internal/blockchain/parser"
 	"github.com/coinbase/chainstorage/internal/cadence"
 	"github.com/coinbase/chainstorage/internal/config"
+	"github.com/coinbase/chainstorage/internal/storage"
 	"github.com/coinbase/chainstorage/internal/storage/metastorage"
 	"github.com/coinbase/chainstorage/internal/utils/fxparams"
 	"github.com/coinbase/chainstorage/internal/utils/log"
@@ -177,37 +179,23 @@ func (t *batchConsolidatorTask) Run(ctx context.Context) error {
 		if cursorHeight > consolidation.ShardSize && cursorHeight-consolidation.ShardSize > repairScanStart {
 			repairScanStart = cursorHeight - consolidation.ShardSize
 		}
-		if repairScanStart < searchStart {
-			repairStart, repairFound, err := t.firstAutoConsolidateWindowStart(
-				ctx,
-				tag,
-				repairScanStart,
-				searchStart,
-				cronConfig.StartHeight,
-				consolidation.MaxBlocks,
-				consolidation.ShardSize,
-			)
-			if err != nil {
-				return err
-			}
-			if repairFound {
-				searchStart = repairStart
-			}
-		}
-	} else {
-		bootstrapStart, bootstrapFound, err := t.firstAutoConsolidateWindowStart(
-			ctx,
-			tag,
-			cronConfig.StartHeight,
-			searchEnd,
-			cronConfig.StartHeight,
-			consolidation.MaxBlocks,
-			consolidation.ShardSize,
-		)
+		repair, err := t.firstAutoConsolidateWindow(ctx, tag, repairScanStart, searchStart, searchEnd)
 		if err != nil {
 			return err
 		}
-		if !bootstrapFound {
+		if repair.ready {
+			searchStart = repair.start
+		}
+	} else {
+		bootstrap, err := t.firstAutoConsolidateWindow(ctx, tag, cronConfig.StartHeight, searchEnd, searchEnd)
+		if err != nil {
+			return err
+		}
+		if !bootstrap.ready {
+			// Only bootstrap the cursor if discovery found no work at all.
+			if bootstrap.sawUnconsolidated {
+				return nil
+			}
 			cursorEnd, cursorEndFound := batchConsolidatorCronRangeEnd(
 				cronConfig.StartHeight,
 				searchEnd,
@@ -216,7 +204,7 @@ func (t *batchConsolidatorTask) Run(ctx context.Context) error {
 			)
 			if !cursorEndFound {
 				t.logger.Info(
-					"batch_consolidator cron found no missing consolidation shadow and no full window to bootstrap cursor",
+					"batch_consolidator cron found no unconsolidated block and no full window to bootstrap cursor",
 					zap.Uint32("tag", tag),
 					zap.Uint64("configured_start_height", cronConfig.StartHeight),
 					zap.Uint64("safe_end_height", searchEnd),
@@ -250,7 +238,7 @@ func (t *batchConsolidatorTask) Run(ctx context.Context) error {
 			)
 			return nil
 		}
-		searchStart = bootstrapStart
+		searchStart = bootstrap.start
 	}
 
 	normalizedStart := batchConsolidatorCronFullWindowStartAtOrAfter(searchStart, consolidation.MaxBlocks, consolidation.ShardSize)
@@ -328,33 +316,62 @@ func (t *batchConsolidatorTask) autoConsolidateWorkflowID() string {
 	return fmt.Sprintf("%s/%s", t.config.Workflows.BatchConsolidator.WorkflowIdentity, autoConsolidateSuffix)
 }
 
-func (t *batchConsolidatorTask) firstAutoConsolidateWindowStart(
+type autoConsolidateWindow struct {
+	start             uint64
+	ready             bool
+	sawUnconsolidated bool
+}
+
+// Discovery stops at scanEnd (the cursor for a lookback), while a full
+// candidate window can extend up to the irreversible safeEnd.
+func (t *batchConsolidatorTask) firstAutoConsolidateWindow(
 	ctx context.Context,
 	tag uint32,
-	searchStart uint64,
-	searchEnd uint64,
-	lowerBound uint64,
-	consolidationWindowBlocks uint64,
-	shardSize uint64,
-) (uint64, bool, error) {
-	if searchEnd <= searchStart {
-		return 0, false, nil
+	scanStart, scanEnd, safeEnd uint64,
+) (autoConsolidateWindow, error) {
+	var result autoConsolidateWindow
+	consolidation := t.config.AWS.Storage.Consolidation
+	lowerBound := t.config.Cron.BatchConsolidator.StartHeight
+	for scanStart < scanEnd {
+		height, found, err := t.metaStorage.GetFirstUnconsolidatedBlockHeight(ctx, tag, scanStart, scanEnd)
+		if err != nil {
+			return result, xerrors.Errorf("failed to get first unconsolidated block height: %w", err)
+		}
+		if !found {
+			break
+		}
+		result.sawUnconsolidated = true
+		start := batchConsolidatorCronObjectWindowStart(height, consolidation.MaxBlocks, consolidation.ShardSize)
+		if start < lowerBound {
+			start = lowerBound
+		}
+		start = batchConsolidatorCronFullWindowStartAtOrAfter(start, consolidation.MaxBlocks, consolidation.ShardSize)
+		end := start + consolidation.MaxBlocks
+		if start >= scanEnd || end <= scanStart || end > safeEnd {
+			break
+		}
+
+		// Shadow writes can cover a window with a gap or broken parent link.
+		// Skip these deterministic validation failures and propagate read errors.
+		blocks, err := t.metaStorage.GetBlocksByHeightRange(ctx, tag, start, end)
+		if err != nil && !xerrors.Is(err, storage.ErrItemNotFound) && !xerrors.Is(err, parser.ErrInvalidChain) {
+			return result, xerrors.Errorf("failed to verify auto_consolidate window [%d, %d): %w", start, end, err)
+		}
+		if err == nil && uint64(len(blocks)) == consolidation.MaxBlocks {
+			result.start = start
+			result.ready = true
+			break
+		}
+		t.logger.Warn("batch_consolidator cron skipped invalid canonical window",
+			zap.Uint32("tag", tag),
+			zap.Uint64("start_height", start),
+			zap.Uint64("end_height", end),
+			zap.Int("returned_blocks", len(blocks)),
+			zap.Error(err),
+		)
+		scanStart, lowerBound = end, end
 	}
-	missingHeight, found, err := t.metaStorage.GetFirstBlockMissingConsolidationShadow(ctx, tag, searchStart, searchEnd)
-	if err != nil {
-		return 0, false, xerrors.Errorf("failed to get first block missing consolidation shadow: %w", err)
-	}
-	if !found {
-		return 0, false, nil
-	}
-	windowStart := batchConsolidatorCronObjectWindowStart(missingHeight, consolidationWindowBlocks, shardSize)
-	if windowStart < lowerBound {
-		windowStart = batchConsolidatorCronFullWindowStartAtOrAfter(lowerBound, consolidationWindowBlocks, shardSize)
-	}
-	if windowStart >= searchEnd {
-		return 0, false, nil
-	}
-	return windowStart, true, nil
+	return result, nil
 }
 
 func (t *batchConsolidatorTask) verifyAutoConsolidateCoverage(ctx context.Context, tag uint32, startHeight uint64, endHeight uint64) error {
