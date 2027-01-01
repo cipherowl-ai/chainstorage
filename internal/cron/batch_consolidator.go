@@ -13,6 +13,7 @@ import (
 
 	"github.com/coinbase/chainstorage/internal/cadence"
 	"github.com/coinbase/chainstorage/internal/config"
+	"github.com/coinbase/chainstorage/internal/storage"
 	"github.com/coinbase/chainstorage/internal/storage/metastorage"
 	"github.com/coinbase/chainstorage/internal/utils/fxparams"
 	"github.com/coinbase/chainstorage/internal/utils/log"
@@ -177,7 +178,7 @@ func (t *batchConsolidatorTask) Run(ctx context.Context) error {
 		if cursorHeight > consolidation.ShardSize && cursorHeight-consolidation.ShardSize > repairScanStart {
 			repairScanStart = cursorHeight - consolidation.ShardSize
 		}
-		if repairScanStart < searchStart {
+		for repairScanStart < searchStart {
 			repairStart, repairFound, err := t.firstAutoConsolidateWindowStart(
 				ctx,
 				tag,
@@ -190,9 +191,34 @@ func (t *batchConsolidatorTask) Run(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			if repairFound {
-				searchStart = repairStart
+			if !repairFound {
+				break
 			}
+			repairStart = batchConsolidatorCronFullWindowStartAtOrAfter(repairStart, consolidation.MaxBlocks, consolidation.ShardSize)
+			repairEnd := repairStart + consolidation.MaxBlocks
+			if repairStart >= searchStart || repairEnd <= repairScanStart || repairEnd > searchEnd {
+				break
+			}
+
+			// A shadow write can cover every present block despite a canonical gap.
+			// Rewinding to that window would fail auto validation on every tick.
+			blocks, err := t.metaStorage.GetBlocksByHeightRange(ctx, tag, repairStart, repairEnd)
+			if err != nil && !xerrors.Is(err, storage.ErrItemNotFound) {
+				return xerrors.Errorf("failed to verify auto_consolidate lookback window [%d, %d): %w", repairStart, repairEnd, err)
+			}
+			if err == nil && uint64(len(blocks)) == consolidation.MaxBlocks {
+				searchStart = repairStart
+				break
+			}
+			t.logger.Warn("batch_consolidator cron skipped incomplete canonical lookback window",
+				zap.Uint32("tag", tag),
+				zap.Uint64("start_height", repairStart),
+				zap.Uint64("end_height", repairEnd),
+				zap.Uint64("cursor_height", cursorHeight),
+				zap.Int("canonical_blocks", len(blocks)),
+				zap.Error(err),
+			)
+			repairScanStart = repairEnd
 		}
 	} else {
 		bootstrapStart, bootstrapFound, err := t.firstAutoConsolidateWindowStart(

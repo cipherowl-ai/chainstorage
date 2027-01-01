@@ -2,6 +2,7 @@ package cron
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -18,9 +19,11 @@ import (
 
 	"github.com/coinbase/chainstorage/internal/cadence"
 	"github.com/coinbase/chainstorage/internal/config"
+	"github.com/coinbase/chainstorage/internal/storage"
 	"github.com/coinbase/chainstorage/internal/storage/metastorage"
 	metastoragemocks "github.com/coinbase/chainstorage/internal/storage/metastorage/mocks"
 	"github.com/coinbase/chainstorage/internal/utils/fxparams"
+	"github.com/coinbase/chainstorage/internal/utils/testutil"
 	"github.com/coinbase/chainstorage/internal/utils/timesource"
 	workflowpkg "github.com/coinbase/chainstorage/internal/workflow"
 	api "github.com/coinbase/chainstorage/protos/coinbase/chainstorage"
@@ -243,6 +246,9 @@ func TestBatchConsolidatorCronRepairsWithinCursorLookback(t *testing.T) {
 	metaStorage.EXPECT().
 		GetFirstUnconsolidatedBlockHeight(gomock.Any(), tag, uint64(10_000), uint64(20_000)).
 		Return(uint64(18_500), true, nil)
+	metaStorage.EXPECT().
+		GetBlocksByHeightRange(gomock.Any(), tag, uint64(18_000), uint64(19_000)).
+		Return(testutil.MakeBlockMetadatasFromStartHeight(18_000, 1_000, tag), nil)
 
 	require.NoError(t, task.Run(context.Background()))
 	require.Len(t, runtime.executions, 1)
@@ -252,6 +258,67 @@ func TestBatchConsolidatorCronRepairsWithinCursorLookback(t *testing.T) {
 		StartHeight: 18_000,
 		EndHeight:   24_000,
 	}, runtime.executions[0].request)
+}
+
+func TestBatchConsolidatorCronSkipsIncompleteCursorLookbackWindow(t *testing.T) {
+	// A historical shadow write may cover every present row despite a missing
+	// canonical height. The auto worker cannot promote such a window.
+	gap := fmt.Errorf("missing canonical height: %w", storage.ErrItemNotFound)
+	for _, tt := range []struct {
+		name       string
+		rangeErr   error
+		nextHeight uint64
+		wantStart  uint64
+		wantErr    error
+	}{
+		{name: "resume at cursor", rangeErr: gap, wantStart: 20_000},
+		{name: "repair next full window", rangeErr: gap, nextHeight: 19_500, wantStart: 19_000},
+		{name: "empty canonical range", wantStart: 20_000},
+		{name: "propagate read failure", rangeErr: context.DeadlineExceeded, wantErr: context.DeadlineExceeded},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			task, runtime, metaStorage, cfg, ctrl := newBatchConsolidatorCronTask(t)
+			defer ctrl.Finish()
+			cfg.Cron.BatchConsolidator.StartHeight = 1_000
+			tag := cfg.GetEffectiveBlockTag(0)
+			metaStorage.EXPECT().
+				GetBlockConsolidationCursor(gomock.Any(), metastorage.BatchConsolidatorAutoConsolidateCursor, tag).
+				Return(uint64(20_000), true, nil)
+			metaStorage.EXPECT().GetLatestBlock(gomock.Any(), tag).
+				Return(&api.BlockMetadata{Tag: tag, Height: 25_000}, nil)
+			metaStorage.EXPECT().
+				GetFirstUnconsolidatedBlockHeight(gomock.Any(), tag, uint64(10_000), uint64(20_000)).
+				Return(uint64(18_500), true, nil)
+			metaStorage.EXPECT().
+				GetBlocksByHeightRange(gomock.Any(), tag, uint64(18_000), uint64(19_000)).
+				Return(nil, tt.rangeErr)
+			if tt.wantErr == nil {
+				metaStorage.EXPECT().
+					GetFirstUnconsolidatedBlockHeight(gomock.Any(), tag, uint64(19_000), uint64(20_000)).
+					Return(tt.nextHeight, tt.nextHeight != 0, nil)
+			}
+			if tt.nextHeight != 0 {
+				metaStorage.EXPECT().
+					GetBlocksByHeightRange(gomock.Any(), tag, uint64(19_000), uint64(20_000)).
+					Return(testutil.MakeBlockMetadatasFromStartHeight(19_000, 1_000, tag), nil)
+			}
+
+			err := task.Run(context.Background())
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				require.Empty(t, runtime.executions)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, runtime.executions, 1)
+			require.Equal(t, &workflowpkg.BatchConsolidatorRequest{
+				Mode:        config.ConsolidationModeAutoConsolidate,
+				Tag:         tag,
+				StartHeight: tt.wantStart,
+				EndHeight:   24_000,
+			}, runtime.executions[0].request)
+		})
+	}
 }
 
 func TestBatchConsolidatorCronDoesNotCapAutoConsolidateAtPromotionGate(t *testing.T) {
