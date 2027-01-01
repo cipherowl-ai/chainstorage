@@ -216,7 +216,7 @@ func (t *batchConsolidatorTask) Run(ctx context.Context) error {
 			)
 			if !cursorEndFound {
 				t.logger.Info(
-					"batch_consolidator cron found no missing consolidation shadow and no full window to bootstrap cursor",
+					"batch_consolidator cron found no unconsolidated block and no full window to bootstrap cursor",
 					zap.Uint32("tag", tag),
 					zap.Uint64("configured_start_height", cronConfig.StartHeight),
 					zap.Uint64("safe_end_height", searchEnd),
@@ -340,14 +340,14 @@ func (t *batchConsolidatorTask) firstAutoConsolidateWindowStart(
 	if searchEnd <= searchStart {
 		return 0, false, nil
 	}
-	missingHeight, found, err := t.metaStorage.GetFirstBlockMissingConsolidationShadow(ctx, tag, searchStart, searchEnd)
+	unconsolidatedHeight, found, err := t.metaStorage.GetFirstUnconsolidatedBlockHeight(ctx, tag, searchStart, searchEnd)
 	if err != nil {
-		return 0, false, xerrors.Errorf("failed to get first block missing consolidation shadow: %w", err)
+		return 0, false, xerrors.Errorf("failed to get first unconsolidated block height: %w", err)
 	}
 	if !found {
 		return 0, false, nil
 	}
-	windowStart := batchConsolidatorCronObjectWindowStart(missingHeight, consolidationWindowBlocks, shardSize)
+	windowStart := batchConsolidatorCronObjectWindowStart(unconsolidatedHeight, consolidationWindowBlocks, shardSize)
 	if windowStart < lowerBound {
 		windowStart = batchConsolidatorCronFullWindowStartAtOrAfter(lowerBound, consolidationWindowBlocks, shardSize)
 	}

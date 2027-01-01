@@ -805,7 +805,10 @@ func (b *blockStorageImpl) GetBlocksMissingConsolidationShadow(ctx context.Conte
 	return records, nil
 }
 
-func (b *blockStorageImpl) GetFirstBlockMissingConsolidationShadow(ctx context.Context, tag uint32, startHeight, endHeight uint64) (uint64, bool, error) {
+// Auto-consolidation can fail after persisting a validated shadow but before
+// switching the primary metadata. Only the build scan should skip that block.
+// Scheduling must revisit the window so the activity can promote it on retry.
+func (b *blockStorageImpl) GetFirstUnconsolidatedBlockHeight(ctx context.Context, tag uint32, startHeight, endHeight uint64) (uint64, bool, error) {
 	if endHeight <= startHeight {
 		return 0, false, nil
 	}
@@ -822,14 +825,6 @@ func (b *blockStorageImpl) GetFirstBlockMissingConsolidationShadow(ctx context.C
 			AND bm.byte_length IS NULL
 			AND bm.object_key_main IS NOT NULL
 			AND bm.object_key_main <> ''
-			AND NOT EXISTS (
-				SELECT 1
-				FROM block_consolidation_shadow shadow
-				WHERE shadow.block_metadata_id = bm.id
-					AND shadow.single_block_object_key_main = bm.object_key_main
-					AND shadow.single_block_storage_generation IS NOT DISTINCT FROM bm.storage_generation
-					AND shadow.validated_at IS NOT NULL
-			)
 		ORDER BY bm.height ASC
 		LIMIT 1`
 	var height uint64
@@ -837,7 +832,7 @@ func (b *blockStorageImpl) GetFirstBlockMissingConsolidationShadow(ctx context.C
 		if err == sql.ErrNoRows {
 			return 0, false, nil
 		}
-		return 0, false, xerrors.Errorf("failed to get first block missing consolidation shadow: %w", err)
+		return 0, false, xerrors.Errorf("failed to get first unconsolidated block height: %w", err)
 	}
 	return height, true, nil
 }
@@ -1276,6 +1271,14 @@ func (b *blockStorageImpl) PersistBlockConsolidationShadows(ctx context.Context,
 // on block_consolidation_shadow becomes its index condition and turns the
 // shadow lookup into a nested range scan (15.7s for the same window).
 //
+// Match each shadow by its primary key. With no shadow statistics PostgreSQL
+// 15 can instead probe (tag, height, block_metadata_id) by tag and ID alone.
+// Without the middle key it can reread the entire tag for each candidate.
+// IS NOT DISTINCT FROM keeps tag and format as filters, so the planner cannot
+// propagate the tag constant or infer the promotable index's format predicate.
+// Both columns are NOT NULL and the tag and format inputs are non-null. Keep
+// the direct join so FOR UPDATE locks only the selected rows, in height order.
+//
 // The updated CTE in promotionQuery deliberately has no byte_length IS NULL
 // re-check: that predicate let the same unbounded index drive a nested loop
 // against the candidates CTE. Candidates are already selected with it and
@@ -1288,7 +1291,7 @@ const promotionInvalidShadowQuery = `
 		FROM canonical_blocks cb
 		JOIN block_metadata bm ON bm.id = cb.block_metadata_id
 		JOIN block_consolidation_shadow shadow ON shadow.block_metadata_id = bm.id
-			AND shadow.tag = bm.tag
+			AND shadow.tag IS NOT DISTINCT FROM bm.tag
 			AND shadow.height = bm.height
 			AND shadow.hash = bm.hash
 			AND shadow.single_block_object_key_main = bm.object_key_main
@@ -1337,7 +1340,7 @@ const promotionQuery = `
 			FROM canonical_blocks cb
 			JOIN block_metadata bm ON bm.id = cb.block_metadata_id
 			JOIN block_consolidation_shadow shadow ON shadow.block_metadata_id = bm.id
-				AND shadow.tag = bm.tag
+				AND shadow.tag IS NOT DISTINCT FROM bm.tag
 				AND shadow.height = bm.height
 				AND shadow.hash = bm.hash
 				AND shadow.single_block_object_key_main = bm.object_key_main
@@ -1355,7 +1358,7 @@ const promotionQuery = `
 				AND shadow.validated_at IS NOT NULL
 				AND shadow.consolidated_object_key_main IS NOT NULL
 				AND shadow.consolidated_object_key_main <> ''
-				AND shadow.object_format = $5
+				AND shadow.object_format IS NOT DISTINCT FROM $5
 				AND shadow.byte_offset >= 0
 				AND shadow.byte_length > 0
 				AND shadow.uncompressed_length IS NOT NULL

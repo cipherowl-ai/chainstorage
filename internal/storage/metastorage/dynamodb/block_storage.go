@@ -294,8 +294,8 @@ func (a *blockStorageImpl) GetBlockConsolidationShadowStats(ctx context.Context,
 	return nil, xerrors.New("GetBlockConsolidationShadowStats not implemented for DynamoDB")
 }
 
-func (a *blockStorageImpl) GetFirstBlockMissingConsolidationShadow(ctx context.Context, tag uint32, startHeight, endHeight uint64) (uint64, bool, error) {
-	return 0, false, xerrors.New("GetFirstBlockMissingConsolidationShadow not implemented for DynamoDB")
+func (a *blockStorageImpl) GetFirstUnconsolidatedBlockHeight(ctx context.Context, tag uint32, startHeight, endHeight uint64) (uint64, bool, error) {
+	return 0, false, xerrors.New("GetFirstUnconsolidatedBlockHeight not implemented for DynamoDB")
 }
 
 func (a *blockStorageImpl) GetFirstPromotableBlockConsolidationShadow(ctx context.Context, tag uint32, startHeight, endHeight uint64) (uint64, bool, error) {

@@ -1113,20 +1113,57 @@ func (s *blockStorageTestSuite) TestGetBlocksMissingConsolidationShadowFiltersAn
 	require.False(actual[0].Metadata.GetSkipped())
 	require.False(actual[1].Metadata.GetSkipped())
 
-	height, found, err := s.accessor.GetFirstBlockMissingConsolidationShadow(ctx, tag, startHeight, startHeight+5)
+	height, found, err := s.accessor.GetFirstUnconsolidatedBlockHeight(ctx, tag, blocks[1].GetHeight(), startHeight+5)
 	require.NoError(err)
 	require.True(found)
 	require.Equal(blocks[1].GetHeight(), height)
 
-	height, found, err = s.accessor.GetFirstBlockMissingConsolidationShadow(ctx, tag, blocks[2].GetHeight(), startHeight+5)
+	height, found, err = s.accessor.GetFirstUnconsolidatedBlockHeight(ctx, tag, blocks[2].GetHeight(), startHeight+5)
 	require.NoError(err)
 	require.True(found)
 	require.Equal(blocks[3].GetHeight(), height)
 
-	height, found, err = s.accessor.GetFirstBlockMissingConsolidationShadow(ctx, tag, startHeight, blocks[1].GetHeight())
+	height, found, err = s.accessor.GetFirstUnconsolidatedBlockHeight(ctx, tag, blocks[4].GetHeight(), startHeight+5)
 	require.NoError(err)
 	require.False(found)
 	require.Zero(height)
+}
+
+func (s *blockStorageTestSuite) TestAutoConsolidationResumesValidatedWindowBeforeMissingWindow() {
+	require := testutil.Require(s.T())
+	ctx := context.Background()
+	start := s.config.Chain.BlockStartHeight
+	blocks := testutil.MakeBlockMetadatasFromStartHeight(start, 4, tag)
+	require.NoError(s.accessor.PersistBlockMetas(ctx, true, blocks, nil))
+
+	// The object was validated before a failed promotion. Nothing needs to be
+	// rebuilt, but both primary rows still point to their single-block objects.
+	for i, block := range blocks[:2] {
+		s.insertConsolidationShadow(ctx, block, "consolidated/first.cscb.zstd", uint64(10+i*20), 20, 20, true, "")
+	}
+	missing, err := s.accessor.GetBlocksMissingConsolidationShadow(ctx, tag, start, start+2, 2)
+	require.NoError(err)
+	require.Empty(missing)
+
+	// Check both the one-window repair scan and bootstrap with a later gap.
+	for _, end := range []uint64{start + 2, start + 4} {
+		height, found, err := s.accessor.GetFirstUnconsolidatedBlockHeight(ctx, tag, start, end)
+		require.NoError(err)
+		require.True(found)
+		require.Equal(start, height)
+	}
+
+	promoted, err := s.accessor.PromoteBlockConsolidationShadows(ctx, tag, start, start+2, 2, config.DefaultSingleBlockObjectRetention)
+	require.NoError(err)
+	require.Equal(uint64(2), promoted.Blocks)
+
+	_, found, err := s.accessor.GetFirstUnconsolidatedBlockHeight(ctx, tag, start, start+2)
+	require.NoError(err)
+	require.False(found)
+	height, found, err := s.accessor.GetFirstUnconsolidatedBlockHeight(ctx, tag, start, start+4)
+	require.NoError(err)
+	require.True(found)
+	require.Equal(start+2, height)
 }
 
 func (s *blockStorageTestSuite) TestGetBlockConsolidationShadowStats() {
@@ -1782,8 +1819,16 @@ func (s *blockStorageTestSuite) TestPromotionPlansBoundTheUnconsolidatedIndexByH
 		{"promotionInvalidShadowQuery", promotionInvalidShadowQuery, []any{tag, windowStart, windowEnd, cscb}},
 		{"promotionQuery", promotionQuery, []any{tag, windowStart, windowEnd, 10, cscb, config.DefaultSingleBlockObjectRetention.Microseconds()}},
 	}
+	// Encourage plain index scans as on the much larger production tables.
+	tx, err := s.db.BeginTx(ctx, nil)
+	require.NoError(err)
+	defer func() { _ = tx.Rollback() }()
+	for _, setting := range []string{`SET LOCAL enable_seqscan = off`, `SET LOCAL enable_bitmapscan = off`} {
+		_, err = tx.ExecContext(ctx, setting)
+		require.NoError(err)
+	}
 	for _, statement := range statements {
-		for _, node := range s.explainPlanNodes(ctx, statement.query, statement.args...) {
+		for _, node := range s.explainPlanNodes(ctx, tx, statement.query, statement.args...) {
 			nodeType, _ := node["Node Type"].(string)
 			if node["Relation Name"] != "block_metadata" || !strings.Contains(nodeType, "Scan") {
 				continue
@@ -1801,21 +1846,33 @@ func (s *blockStorageTestSuite) TestPromotionPlansBoundTheUnconsolidatedIndexByH
 			require.NotEmpty(condition, "%s scans block_metadata with no index condition: %v", statement.name, node)
 		}
 	}
+	// A new shadow table can have indexes but no column statistics. This
+	// models the pre-build probe without inheriting stats from earlier tests.
+	_, err = tx.ExecContext(ctx, `CREATE TEMP TABLE block_consolidation_shadow
+		(LIKE block_consolidation_shadow INCLUDING INDEXES) ON COMMIT DROP`)
+	require.NoError(err)
+	for _, statement := range statements {
+		for _, node := range s.explainPlanNodes(ctx, tx, statement.query, statement.args...) {
+			nodeType, _ := node["Node Type"].(string)
+			if node["Relation Name"] != "block_consolidation_shadow" || !strings.Contains(nodeType, "Scan") {
+				continue
+			}
+			condition, _ := node["Index Cond"].(string)
+			if node["Index Name"] == "block_consolidation_shadow_pkey" {
+				require.Contains(condition, "block_metadata_id =", "%s scans the whole shadow primary key: %v", statement.name, node)
+				continue
+			}
+			// An ID after a missing height in (tag, height, block_metadata_id)
+			// still visits the entire tag on PostgreSQL 15.
+			require.Contains(condition, "tag =", "%s scans shadows without a tag: %v", statement.name, node)
+			require.Contains(condition, "height =", "%s scans shadows without a point height: %v", statement.name, node)
+		}
+	}
 }
 
-// explainPlanNodes returns every node of the statement's plan. Sequential and
-// bitmap scans are disabled for the explain: a production-sized table is read
-// by plain index scans here, and the small test tables would otherwise plan
-// unlike one.
-func (s *blockStorageTestSuite) explainPlanNodes(ctx context.Context, query string, args ...any) []map[string]any {
+// explainPlanNodes returns every node of the statement's plan without executing it.
+func (s *blockStorageTestSuite) explainPlanNodes(ctx context.Context, tx *sql.Tx, query string, args ...any) []map[string]any {
 	require := testutil.Require(s.T())
-	tx, err := s.db.BeginTx(ctx, nil)
-	require.NoError(err)
-	defer func() { _ = tx.Rollback() }()
-	for _, setting := range []string{`SET LOCAL enable_seqscan = off`, `SET LOCAL enable_bitmapscan = off`} {
-		_, err = tx.ExecContext(ctx, setting)
-		require.NoError(err)
-	}
 	var raw []byte
 	require.NoError(tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+query, args...).Scan(&raw))
 	var plans []map[string]any
