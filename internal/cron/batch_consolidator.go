@@ -11,6 +11,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/xerrors"
 
+	"github.com/coinbase/chainstorage/internal/blockchain/parser"
 	"github.com/coinbase/chainstorage/internal/cadence"
 	"github.com/coinbase/chainstorage/internal/config"
 	"github.com/coinbase/chainstorage/internal/storage"
@@ -191,7 +192,6 @@ func (t *batchConsolidatorTask) Run(ctx context.Context) error {
 			return err
 		}
 		if !bootstrap.ready {
-			// Skipping an incomplete window is not evidence of full consolidation.
 			// Only bootstrap the cursor if discovery found no work at all.
 			if bootstrap.sawUnconsolidated {
 				return nil
@@ -351,10 +351,10 @@ func (t *batchConsolidatorTask) firstAutoConsolidateWindow(
 			break
 		}
 
-		// A shadow write can cover every present block despite a canonical gap.
-		// Starting there would fail auto validation on every tick.
+		// Shadow writes can cover a window with a gap or broken parent link.
+		// Skip these deterministic validation failures and propagate read errors.
 		blocks, err := t.metaStorage.GetBlocksByHeightRange(ctx, tag, start, end)
-		if err != nil && !xerrors.Is(err, storage.ErrItemNotFound) {
+		if err != nil && !xerrors.Is(err, storage.ErrItemNotFound) && !xerrors.Is(err, parser.ErrInvalidChain) {
 			return result, xerrors.Errorf("failed to verify auto_consolidate window [%d, %d): %w", start, end, err)
 		}
 		if err == nil && uint64(len(blocks)) == consolidation.MaxBlocks {
@@ -362,7 +362,7 @@ func (t *batchConsolidatorTask) firstAutoConsolidateWindow(
 			result.ready = true
 			break
 		}
-		t.logger.Warn("batch_consolidator cron skipped incomplete canonical window",
+		t.logger.Warn("batch_consolidator cron skipped invalid canonical window",
 			zap.Uint32("tag", tag),
 			zap.Uint64("start_height", start),
 			zap.Uint64("end_height", end),

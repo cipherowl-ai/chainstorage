@@ -17,6 +17,7 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
 
+	"github.com/coinbase/chainstorage/internal/blockchain/parser"
 	"github.com/coinbase/chainstorage/internal/cadence"
 	"github.com/coinbase/chainstorage/internal/config"
 	"github.com/coinbase/chainstorage/internal/storage"
@@ -261,10 +262,14 @@ func TestBatchConsolidatorCronRepairsWithinCursorLookback(t *testing.T) {
 	}, runtime.executions[0].request)
 }
 
-func TestBatchConsolidatorCronSkipsIncompleteWindow(t *testing.T) {
-	// A historical shadow write may cover every present row despite a missing
-	// canonical height. The auto worker cannot promote such a window.
+func TestBatchConsolidatorCronSkipsInvalidCanonicalWindow(t *testing.T) {
+	// Shadow writes can cover every present row despite a gap or broken link.
+	// The auto worker cannot promote such a window.
 	gap := fmt.Errorf("missing canonical height: %w", storage.ErrItemNotFound)
+	blocks := testutil.MakeBlockMetadatasFromStartHeight(18_000, 1_000, 2)
+	blocks[500].ParentHash = "0xdeadbeef"
+	brokenLink := parser.ValidateChain(blocks, nil)
+	require.ErrorIs(t, brokenLink, parser.ErrInvalidChain)
 	for _, tt := range []struct {
 		name       string
 		bootstrap  bool
@@ -277,6 +282,8 @@ func TestBatchConsolidatorCronSkipsIncompleteWindow(t *testing.T) {
 		{name: "bootstrap at next complete window", bootstrap: true, rangeErr: gap, nextHeight: 19_500, wantStart: 19_000},
 		{name: "do not bootstrap a cursor over a gap", bootstrap: true, rangeErr: gap},
 		{name: "repair next full window", rangeErr: gap, nextHeight: 19_500, wantStart: 19_000},
+		{name: "resume at cursor after broken link", rangeErr: brokenLink, wantStart: 20_000},
+		{name: "bootstrap past broken link", bootstrap: true, rangeErr: brokenLink, nextHeight: 19_500, wantStart: 19_000},
 		{name: "empty canonical range", wantStart: 20_000},
 		{name: "propagate read failure", rangeErr: context.DeadlineExceeded, wantErr: context.DeadlineExceeded},
 	} {
