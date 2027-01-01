@@ -178,62 +178,24 @@ func (t *batchConsolidatorTask) Run(ctx context.Context) error {
 		if cursorHeight > consolidation.ShardSize && cursorHeight-consolidation.ShardSize > repairScanStart {
 			repairScanStart = cursorHeight - consolidation.ShardSize
 		}
-		for repairScanStart < searchStart {
-			repairStart, repairFound, err := t.firstAutoConsolidateWindowStart(
-				ctx,
-				tag,
-				repairScanStart,
-				searchStart,
-				cronConfig.StartHeight,
-				consolidation.MaxBlocks,
-				consolidation.ShardSize,
-			)
-			if err != nil {
-				return err
-			}
-			if !repairFound {
-				break
-			}
-			repairStart = batchConsolidatorCronFullWindowStartAtOrAfter(repairStart, consolidation.MaxBlocks, consolidation.ShardSize)
-			repairEnd := repairStart + consolidation.MaxBlocks
-			if repairStart >= searchStart || repairEnd <= repairScanStart || repairEnd > searchEnd {
-				break
-			}
-
-			// A shadow write can cover every present block despite a canonical gap.
-			// Rewinding to that window would fail auto validation on every tick.
-			blocks, err := t.metaStorage.GetBlocksByHeightRange(ctx, tag, repairStart, repairEnd)
-			if err != nil && !xerrors.Is(err, storage.ErrItemNotFound) {
-				return xerrors.Errorf("failed to verify auto_consolidate lookback window [%d, %d): %w", repairStart, repairEnd, err)
-			}
-			if err == nil && uint64(len(blocks)) == consolidation.MaxBlocks {
-				searchStart = repairStart
-				break
-			}
-			t.logger.Warn("batch_consolidator cron skipped incomplete canonical lookback window",
-				zap.Uint32("tag", tag),
-				zap.Uint64("start_height", repairStart),
-				zap.Uint64("end_height", repairEnd),
-				zap.Uint64("cursor_height", cursorHeight),
-				zap.Int("canonical_blocks", len(blocks)),
-				zap.Error(err),
-			)
-			repairScanStart = repairEnd
-		}
-	} else {
-		bootstrapStart, bootstrapFound, err := t.firstAutoConsolidateWindowStart(
-			ctx,
-			tag,
-			cronConfig.StartHeight,
-			searchEnd,
-			cronConfig.StartHeight,
-			consolidation.MaxBlocks,
-			consolidation.ShardSize,
-		)
+		repair, err := t.firstAutoConsolidateWindow(ctx, tag, repairScanStart, searchStart, searchEnd)
 		if err != nil {
 			return err
 		}
-		if !bootstrapFound {
+		if repair.ready {
+			searchStart = repair.start
+		}
+	} else {
+		bootstrap, err := t.firstAutoConsolidateWindow(ctx, tag, cronConfig.StartHeight, searchEnd, searchEnd)
+		if err != nil {
+			return err
+		}
+		if !bootstrap.ready {
+			// Skipping an incomplete window is not evidence of full consolidation.
+			// Only bootstrap the cursor if discovery found no work at all.
+			if bootstrap.sawUnconsolidated {
+				return nil
+			}
 			cursorEnd, cursorEndFound := batchConsolidatorCronRangeEnd(
 				cronConfig.StartHeight,
 				searchEnd,
@@ -276,7 +238,7 @@ func (t *batchConsolidatorTask) Run(ctx context.Context) error {
 			)
 			return nil
 		}
-		searchStart = bootstrapStart
+		searchStart = bootstrap.start
 	}
 
 	normalizedStart := batchConsolidatorCronFullWindowStartAtOrAfter(searchStart, consolidation.MaxBlocks, consolidation.ShardSize)
@@ -354,33 +316,62 @@ func (t *batchConsolidatorTask) autoConsolidateWorkflowID() string {
 	return fmt.Sprintf("%s/%s", t.config.Workflows.BatchConsolidator.WorkflowIdentity, autoConsolidateSuffix)
 }
 
-func (t *batchConsolidatorTask) firstAutoConsolidateWindowStart(
+type autoConsolidateWindow struct {
+	start             uint64
+	ready             bool
+	sawUnconsolidated bool
+}
+
+// Discovery stops at scanEnd (the cursor for a lookback), while a full
+// candidate window can extend up to the irreversible safeEnd.
+func (t *batchConsolidatorTask) firstAutoConsolidateWindow(
 	ctx context.Context,
 	tag uint32,
-	searchStart uint64,
-	searchEnd uint64,
-	lowerBound uint64,
-	consolidationWindowBlocks uint64,
-	shardSize uint64,
-) (uint64, bool, error) {
-	if searchEnd <= searchStart {
-		return 0, false, nil
+	scanStart, scanEnd, safeEnd uint64,
+) (autoConsolidateWindow, error) {
+	var result autoConsolidateWindow
+	consolidation := t.config.AWS.Storage.Consolidation
+	lowerBound := t.config.Cron.BatchConsolidator.StartHeight
+	for scanStart < scanEnd {
+		height, found, err := t.metaStorage.GetFirstUnconsolidatedBlockHeight(ctx, tag, scanStart, scanEnd)
+		if err != nil {
+			return result, xerrors.Errorf("failed to get first unconsolidated block height: %w", err)
+		}
+		if !found {
+			break
+		}
+		result.sawUnconsolidated = true
+		start := batchConsolidatorCronObjectWindowStart(height, consolidation.MaxBlocks, consolidation.ShardSize)
+		if start < lowerBound {
+			start = lowerBound
+		}
+		start = batchConsolidatorCronFullWindowStartAtOrAfter(start, consolidation.MaxBlocks, consolidation.ShardSize)
+		end := start + consolidation.MaxBlocks
+		if start >= scanEnd || end <= scanStart || end > safeEnd {
+			break
+		}
+
+		// A shadow write can cover every present block despite a canonical gap.
+		// Starting there would fail auto validation on every tick.
+		blocks, err := t.metaStorage.GetBlocksByHeightRange(ctx, tag, start, end)
+		if err != nil && !xerrors.Is(err, storage.ErrItemNotFound) {
+			return result, xerrors.Errorf("failed to verify auto_consolidate window [%d, %d): %w", start, end, err)
+		}
+		if err == nil && uint64(len(blocks)) == consolidation.MaxBlocks {
+			result.start = start
+			result.ready = true
+			break
+		}
+		t.logger.Warn("batch_consolidator cron skipped incomplete canonical window",
+			zap.Uint32("tag", tag),
+			zap.Uint64("start_height", start),
+			zap.Uint64("end_height", end),
+			zap.Int("returned_blocks", len(blocks)),
+			zap.Error(err),
+		)
+		scanStart, lowerBound = end, end
 	}
-	unconsolidatedHeight, found, err := t.metaStorage.GetFirstUnconsolidatedBlockHeight(ctx, tag, searchStart, searchEnd)
-	if err != nil {
-		return 0, false, xerrors.Errorf("failed to get first unconsolidated block height: %w", err)
-	}
-	if !found {
-		return 0, false, nil
-	}
-	windowStart := batchConsolidatorCronObjectWindowStart(unconsolidatedHeight, consolidationWindowBlocks, shardSize)
-	if windowStart < lowerBound {
-		windowStart = batchConsolidatorCronFullWindowStartAtOrAfter(lowerBound, consolidationWindowBlocks, shardSize)
-	}
-	if windowStart >= searchEnd {
-		return 0, false, nil
-	}
-	return windowStart, true, nil
+	return result, nil
 }
 
 func (t *batchConsolidatorTask) verifyAutoConsolidateCoverage(ctx context.Context, tag uint32, startHeight uint64, endHeight uint64) error {
